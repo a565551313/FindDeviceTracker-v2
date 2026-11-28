@@ -1,0 +1,43 @@
+## Built files
+*.apk
+*.aar
+*.ap_
+*.aab
+
+## Gradle / Build 输出
+.gradle/
+build/
+*/build/
+captures/
+out/
+.cxx/
+
+## Local configuration files（含本机 SDK 路径，不应提交）
+local.properties
+
+## Android Studio / IntelliJ IDEA
+.idea/
+*.iml
+.navigation/
+*.ipr
+*.iws
+
+## Keystore（签名密钥，严禁提交）
+*.jks
+*.keystore
+
+## Log Files
+*.log
+
+## OS 生成文件
+.DS_Store
+Thumbs.db
+
+## Kotlin
+.kotlin/
+
+## 第三方 crash dump / heap dump（原项目曾出现过 800MB+ 的 hprof 文件）
+*.hprof
+
+## NDK
+.externalNativeBuild/

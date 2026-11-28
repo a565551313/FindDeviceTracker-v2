@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<link rel="stylesheet" href="leaflet.css" />
+<style>
+  html, body, #map { margin:0; padding:0; width:100%; height:100%; }
+  #map { background:#F5F5F5; }
+  .leaflet-container { font-family: -apple-system, system-ui, sans-serif; }
+
+  /* 克制风格 HUD：墨绿主色，低调阴影，不抢视觉 */
+  #hud {
+    position:absolute; z-index:1000; left:12px; bottom:16px;
+    background:rgba(255,255,255,.96); border-radius:12px; padding:10px 14px;
+    box-shadow:0 1px 6px rgba(0,0,0,.12); font-size:12.5px; line-height:1.55;
+    max-width:70%; color:#1A1A1A;
+  }
+  #hud b { color:#2E5A44; font-size:13.5px; }
+  #hud.dark { background:rgba(30,30,30,.95); color:#F0F0F0; }
+  #hud.dark b { color:#8BC4A9; }
+
+  /* 常去地点簇状气泡：数字 + 半透明圆，替代原来堆叠的离散热力点 */
+  .cluster-bubble {
+    display:flex; align-items:center; justify-content:center;
+    font-weight:600; font-size:12px; color:#fff;
+    background:rgba(46,90,68,.82); border:2px solid rgba(255,255,255,.9);
+    border-radius:50%; box-shadow:0 1px 4px rgba(0,0,0,.25);
+  }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="hud">正在加载地图…</div>
+<script src="leaflet.js"></script>
+<script>
+// ====== 高德瓦片（GCJ02，与华为云坐标一致，免 Key）======
+var map = L.map('map', { zoomControl:true, preferCanvas:true }).setView([39.9, 116.4], 13);
+L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', {
+  subdomains: '1234', maxZoom: 18, minZoom: 3, attribution: '高德地图'
+}).addTo(map);
+
+var marker = null;           // 设备当前点
+var fullTrackLine = null;    // 完整历史轨迹（淡色底）
+var highlightLine = null;    // 时间轴选中时段的高亮轨迹段
+var hullLayer = null;        // 活动范围凸包（半透明色块，不用描边多边形）
+var bubbleLayers = [];       // 常去地点簇状气泡
+var hud = document.getElementById('hud');
+
+function setHud(html){ hud.innerHTML = html; }
+
+/** 切换深浅色（供 App 主题联动）。mode: 'light' | 'dark' */
+window.setTheme = function(mode){
+  if (mode === 'dark') hud.classList.add('dark');
+  else hud.classList.remove('dark');
+};
+
+// ====== JS 接口（由原生通过 evaluateJavascript 调用）======
+
+/** 更新设备当前位置。lat/lng 为 GCJ02。 */
+window.updateDevice = function(lat, lng, label, timeStr, accuracy){
+  lat = Number(lat); lng = Number(lng);
+  if (isNaN(lat) || isNaN(lng)) return;
+  if (!marker) {
+    marker = L.marker([lat, lng]).addTo(map);
+    marker.bindPopup(label || '设备');
+  } else {
+    marker.setLatLng([lat, lng]);
+  }
+  map.panTo([lat, lng]);
+  var acc = (accuracy && accuracy > 0) ? (' · 精度 ' + Math.round(accuracy) + 'm') : '';
+  setHud('<b>' + (label || '设备') + '</b><br>' + lat.toFixed(5) + ', ' + lng.toFixed(5) +
+         acc + (timeStr ? '<br>更新：' + timeStr : ''));
+};
+
+/** 绘制完整历史轨迹折线（淡色底）。points = [[lat,lng], ...] GCJ02。 */
+window.drawTrack = function(pointsJson){
+  var pts = JSON.parse(pointsJson);
+  if (fullTrackLine) map.removeLayer(fullTrackLine);
+  if (!pts || pts.length < 2) return;
+  fullTrackLine = L.polyline(pts, {color:'#5A8F78', weight:3, opacity:.45}).addTo(map);
+};
+
+/**
+ * 高亮时间轴选中时段的轨迹段（用于按天回放拖动联动）。
+ * points = [[lat,lng], ...] GCJ02，截止到拖动位置的轨迹点。
+ */
+window.highlightTrack = function(pointsJson){
+  var pts = JSON.parse(pointsJson);
+  if (highlightLine) map.removeLayer(highlightLine);
+  if (!pts || pts.length < 2) return;
+  highlightLine = L.polyline(pts, {color:'#2E5A44', weight:4, opacity:.9}).addTo(map);
+  var last = pts[pts.length - 1];
+  if (marker) marker.setLatLng(last); else marker = L.marker(last).addTo(map);
+  map.panTo(last);
+};
+
+/** 绘制活动范围凸包：半透明色块叠加，不用生硬描边。hull = [[lat,lng], ...]。 */
+window.drawHull = function(hullJson){
+  var pts = JSON.parse(hullJson);
+  if (hullLayer) map.removeLayer(hullLayer);
+  if (!pts || pts.length < 3) return;
+  hullLayer = L.polygon(pts, {
+    color:'#5A8F78', weight:1, opacity:.35,
+    fillColor:'#8BC4A9', fillOpacity:.18
+  }).addTo(map);
+};
+
+/**
+ * 绘制常去地点簇状气泡：气泡大小按到访次数，气泡上直接显示数字。
+ * 替代原来大量离散点堆叠的热力点做法（视觉易显脏）。
+ * bubbles = [{lat,lng,visitCount,radiusMeters}, ...]。
+ */
+window.drawBubbles = function(bubblesJson){
+  var arr = JSON.parse(bubblesJson);
+  bubbleLayers.forEach(function(l){ map.removeLayer(l); });
+  bubbleLayers = [];
+  if (!arr || !arr.length) return;
+  arr.forEach(function(p){
+    var size = Math.min(48, 24 + Math.log2((p.visitCount||1)+1) * 6);
+    var icon = L.divIcon({
+      className: '',
+      html: '<div class="cluster-bubble" style="width:' + size + 'px;height:' + size + 'px;">' +
+            (p.visitCount || '') + '</div>',
+      iconSize: [size, size]
+    });
+    var m = L.marker([p.lat, p.lng], {icon: icon}).addTo(map);
+    bubbleLayers.push(m);
+  });
+};
+
+/** 清空所有图层。 */
+window.clearAll = function(){
+  if (marker){ map.removeLayer(marker); marker=null; }
+  if (fullTrackLine){ map.removeLayer(fullTrackLine); fullTrackLine=null; }
+  if (highlightLine){ map.removeLayer(highlightLine); highlightLine=null; }
+  if (hullLayer){ map.removeLayer(hullLayer); hullLayer=null; }
+  bubbleLayers.forEach(function(l){ map.removeLayer(l); });
+  bubbleLayers = [];
+  setHud('暂无定位数据');
+};
+
+setHud('地图就绪，等待定位数据…');
+</script>
+</body>
+</html>

@@ -1,0 +1,299 @@
+package com.kiro.finddevicetracker.net
+
+import com.kiro.finddevicetracker.coord.CoordConverter
+import com.google.gson.Gson
+import com.google.gson.JsonObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.TimeUnit
+
+/**
+ * 华为云查找设备业务 API 客户端。
+ * - 使用会话 Cookie 鉴权。
+ * - 检测到 code=990 / HTTP 401/403 时自动重新登录（账密已存）并重试一次。
+ * - 账密未存或登录触发验证码时抛 AuthExpiredException，UI 提示重新登录。
+ *
+ * 从原项目 FindDeviceTracker 完全迁移，保持业务逻辑一致性，不改动接口协议。
+ */
+class HuaweiApi(private val store: CookieStore) {
+
+    private val gson = Gson()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+    private val auth = HuaweiAuth(store)
+    private val jsonType = "application/json;charset=UTF-8".toMediaType()
+
+    private suspend fun post(path: String, payload: Map<String, Any?>): JsonObject =
+        withContext(Dispatchers.IO) {
+            val body = gson.toJson(payload).toRequestBody(jsonType)
+            executeWithRetry(path, body)
+        }
+
+    private suspend fun executeWithRetry(path: String, body: RequestBody, retried: Boolean = false): JsonObject {
+        if (!store.isCookieUsable() && !retried) {
+            val filled = tryEnsureUserId(path)
+            if (!filled) reloginOrThrow()
+        }
+        val req = Request.Builder()
+            .url(HuaweiConstants.BASE_URL + path)
+            .post(body)
+            .headers(buildHeaders())
+            .build()
+        val (status, text) = client.newCall(req).execute().use { resp ->
+            resp.code to resp.body?.string().orEmpty()
+        }
+        if (status == 401 || status == 403) {
+            if (!retried) { reloginOrThrow(); return executeWithRetry(path, body, true) }
+            throw AuthExpiredException("会话失效（HTTP $status）")
+        }
+        val obj = try {
+            gson.fromJson(text, JsonObject::class.java)
+        } catch (e: Exception) {
+            throw RuntimeException("响应非 JSON（登录态可能已失效): ${text.take(120)}")
+        } ?: throw AuthExpiredException("空响应")
+        val code = obj.get("code")?.asInt ?: -1
+        val errInfo = obj.get("info")?.asString ?: ""
+        if (code == 990 || code == 401) {
+            if (!retried) { reloginOrThrow(); return executeWithRetry(path, body, true) }
+            throw AuthExpiredException("登录态无效（code $code）：$errInfo")
+        }
+        return obj
+    }
+
+    /**
+     * Cookie 缺 USER_ID 时，用现有 Cookie 访问门户 /home，
+     * 捕获服务端 Set-Cookie 里新下发的 USER_ID 等身份 Cookie 并合并。
+     */
+    private suspend fun tryEnsureUserId(forPath: String): Boolean = withContext(Dispatchers.IO) {
+        if (store.cookieHeader.isEmpty()) return@withContext false
+        val captured = mutableMapOf<String, String>()
+        val probe = OkHttpClient.Builder()
+            .followRedirects(true)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .cookieJar(object : CookieJar {
+                override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+                    cookies.forEach { captured[it.name] = it.value }
+                }
+                override fun loadForRequest(url: HttpUrl): List<Cookie> =
+                    CookieStore.parseCookie(store.cookieHeader).map { (k, v) ->
+                        Cookie.Builder().name(k).value(v).domain(url.host).path("/").build()
+                    }
+            }).build()
+        try {
+            val req = Request.Builder()
+                .url(HuaweiConstants.BASE_URL + "/home")
+                .header("User-Agent", HuaweiConstants.USER_AGENT)
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .build()
+            probe.newCall(req).execute().use { it.body?.string() }
+            if (captured.isNotEmpty()) store.mergeCookies(captured)
+            store.isCookieUsable()
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private suspend fun reloginOrThrow() {
+        if (store.account.isEmpty() || store.password.isEmpty()) {
+            throw AuthExpiredException("登录态失效，且未保存账号密码，请重新登录")
+        }
+        try {
+            auth.login(store.account, store.password)
+        } catch (e: LoginException) {
+            throw AuthExpiredException("自动重登失败：${e.message}")
+        }
+    }
+
+    private fun buildHeaders(): Headers {
+        val b = Headers.Builder()
+            .add("Accept", "application/json, text/plain, */*")
+            .add("X-Requested-With", "XMLHttpRequest")
+            .add("Origin", HuaweiConstants.BASE_URL)
+            .add("Referer", HuaweiConstants.WEB_PORTAL)
+            .add("User-Agent", HuaweiConstants.USER_AGENT)
+            .add("x-hw-framework-type", "web")
+            .add("x-hw-need-location", "1")
+            .add("x-hw-trace-id", HuaweiConstants.traceId())
+            .add("Content-Type", "application/json;charset=UTF-8")
+        store.csrfToken()?.let { b.add("CSRFToken", it) }
+        store.userId()?.let { b.add("userId", it) }
+        if (store.cookieHeader.isNotEmpty()) b.add("Cookie", store.cookieHeader)
+        return b.build()
+    }
+
+    /** 获取设备列表（含共享设备）。 */
+    suspend fun getDevices(): List<Device> {
+        val own = mutableListOf<Device>()
+        for (tab in listOf(2, 1)) {
+            val obj = post(HuaweiConstants.EP_DEVICE_LIST, mapOf(
+                "traceId" to HuaweiConstants.traceId(),
+                "tabLocation" to tab,
+                "portalType" to 0,
+                "deviceType" to 0
+            ))
+            if (obj.get("code")?.asInt != 0) continue
+            obj.getAsJsonArray("deviceList")?.forEach { el ->
+                val d = el.asJsonObject
+                val id = d.optStr("deviceId")
+                if (id.isEmpty()) return@forEach
+                own.add(Device(
+                    id = id,
+                    key = id,
+                    name = d.optStr("deviceAliasName").ifEmpty { d.optStr("deviceName") }
+                        .ifEmpty { d.optStr("model") }.ifEmpty { "Huawei device" },
+                    model = d.optStr("model").ifEmpty { d.optStr("deviceTypeName") }.ifEmpty { null },
+                    category = d.optStr("deviceCategory").ifEmpty { null },
+                    deviceType = d.optInt("deviceType", 9),
+                    perDeviceType = d.optStr("perDeviceType").ifEmpty { "0" }
+                ))
+            }
+        }
+        val shared = post(HuaweiConstants.EP_SHARE_GRANTS, mapOf("traceId" to HuaweiConstants.traceId()))
+        if (shared.get("code")?.asInt == 0) {
+            shared.getAsJsonArray("shareGrantInfoList")?.forEach { el ->
+                val g = el.asJsonObject
+                val id = g.optStr("senderDeviceId")
+                val sender = g.optStr("senderUserId")
+                if (id.isEmpty() || sender.isEmpty()) return@forEach
+                own.add(Device(
+                    id = id,
+                    key = "$sender:$id",
+                    name = g.optStr("senderDeviceName").ifEmpty { "Family device" },
+                    model = g.optStr("senderDeviceModel").ifEmpty { null },
+                    deviceType = g.optInt("senderDeviceType", 9),
+                    isShared = true,
+                    senderUserId = sender,
+                    ownerName = g.optStr("senderNickName").ifEmpty { g.optStr("senderName") }
+                        .ifEmpty { null }
+                ))
+            }
+        }
+        return own.distinctBy { it.key }
+    }
+
+    /** 下发定位命令。返回是否成功。 */
+    suspend fun locate(device: Device): Boolean {
+        val obj = post(HuaweiConstants.EP_LOCATE, locatePayload(device))
+        return obj.get("code")?.asInt == 0
+    }
+
+    /** 查询定位结果（单次）。 */
+    suspend fun query(device: Device, sequence: Int): JsonObject =
+        post(HuaweiConstants.EP_QUERY, queryPayload(device, sequence))
+
+    /**
+     * 轻量刷新：只查询云端最新定位结果，不下发 locate 唤醒设备。
+     * 对应官方地图页的"自动刷新"——省电、可高频轮询。
+     */
+    suspend fun pollLatest(device: Device): LocateFix? {
+        for (seq in 0..2) {
+            val obj = query(device, seq)
+            val code = obj.get("code")?.asInt ?: -1
+            if (code == 0 || code == 1) {
+                parseLocate(obj)?.let { return it }
+            } else if (code == 990) {
+                throw AuthExpiredException("会话失效 code 990")
+            }
+        }
+        return null
+    }
+
+    /**
+     * 完整定位：locate → 轮询 query，最多 30 秒、每 2 秒一次。
+     */
+    suspend fun locateAndWait(device: Device, timeoutMs: Long = 30_000): LocateFix? {
+        if (!locate(device)) return null
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var seq = 0
+        while (System.currentTimeMillis() < deadline) {
+            val obj = query(device, seq)
+            val code = obj.get("code")?.asInt ?: -1
+            if (code == 0 || code == 1) {
+                val fix = parseLocate(obj)
+                if (fix != null) return fix
+                val exe = obj.optStr("exeResult")
+                if (exe == "0") return null
+            } else if (code == 990) {
+                throw AuthExpiredException("会话失效 code 990")
+            } else if (code == -1) {
+                return null
+            }
+            seq++
+            kotlinx.coroutines.delay(2000)
+        }
+        return null
+    }
+
+    private fun locatePayload(d: Device) = mutableMapOf<String, Any?>(
+        "deviceType" to d.deviceType,
+        "deviceId" to d.id,
+        "perDeviceType" to d.perDeviceType,
+        "cptList" to "",
+        "traceId" to HuaweiConstants.traceId()
+    ).apply {
+        if (d.isShared) { put("senderUserId", d.senderUserId); put("relationType", 2) }
+    }
+
+    private fun queryPayload(d: Device, seq: Int) = mutableMapOf<String, Any?>(
+        "traceId" to HuaweiConstants.traceId(),
+        "deviceId" to d.id,
+        "deviceType" to d.deviceType,
+        "perDeviceType" to d.perDeviceType,
+        "sequence" to seq,
+        "presetDevice" to false
+    ).apply {
+        if (d.isShared) { put("senderUserId", d.senderUserId); put("relationType", 2) }
+    }
+
+    /** 解析定位结果为 LocateFix（云端返回 GCJ02，同步算好 WGS84）。 */
+    private fun parseLocate(obj: JsonObject): LocateFix? {
+        val info = obj.getAsJsonObject("locateInfo") ?: return null
+        val coord = info.getAsJsonObject("coordinateInfo")
+        var lat = coord?.optDouble("latitude") ?: info.optDouble("latitude")
+        var lng = coord?.optDouble("longitude") ?: info.optDouble("longitude")
+        val wLat = info.optDouble("latitude_WGS")
+        val wLng = info.optDouble("longitude_WGS")
+        if ((lat == null || lng == null) && wLat != null && wLng != null) {
+            val g = CoordConverter.wgs84ToGcj02(wLat, wLng)
+            lat = g.lat; lng = g.lng
+        }
+        if (lat == null || lng == null) return null
+        val wgs = if (wLat != null && wLng != null) wLat to wLng
+            else CoordConverter.gcj02ToWgs84(lat, lng).let { it.lat to it.lng }
+        val batt = (info.getAsJsonObject("batteryStatus")?.optInt("percentage", -1)
+            ?: info.optInt("battery", -1)).takeIf { it >= 0 }
+        val time = (coord?.optLong("time") ?: info.optLong("executeTime")
+            ?: info.optLong("locateTime")) ?: System.currentTimeMillis()
+        return LocateFix(
+            gcjLat = lat, gcjLng = lng,
+            wgsLat = wgs.first, wgsLng = wgs.second,
+            accuracy = coord?.optDouble("accuracy") ?: info.optDouble("accuracy"),
+            battery = batt,
+            charging = info.getAsJsonObject("batteryStatus")?.get("isCharging")?.asBoolean,
+            screenLocked = info.get("isLockScreen")?.asString?.let { it == "1" },
+            time = time,
+            exResult = obj.optStr("exeResult").ifEmpty { info.optStr("exeResult") }.ifEmpty { null }
+        )
+    }
+
+    private fun JsonObject.optStr(k: String): String =
+        this.get(k)?.takeIf { !it.isJsonNull }?.asString ?: ""
+    private fun JsonObject.optInt(k: String, default: Int): Int =
+        this.get(k)?.takeIf { !it.isJsonNull }?.let {
+            try { it.asInt } catch (e: Exception) { default }
+        } ?: default
+    private fun JsonObject.optDouble(k: String): Double? =
+        this.get(k)?.takeIf { !it.isJsonNull }?.let {
+            try { it.asDouble } catch (e: Exception) { null }
+        }
+    private fun JsonObject.optLong(k: String): Long? =
+        this.get(k)?.takeIf { !it.isJsonNull }?.let {
+            try { it.asLong } catch (e: Exception) { null }
+        }
+}
