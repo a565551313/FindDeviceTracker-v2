@@ -1,7 +1,6 @@
 package com.kiro.finddevicetracker.net
 
-import com.google.gson.Gson
-import com.google.gson.JsonObject
+import com.google.gson.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.*
@@ -11,14 +10,7 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /**
- * 华为云账号登录（账密直连路径）。复刻 auth.py 的流程：
- *   登录页 → getBaseSwitchInfo → getPageInfo → dev(设备指纹)
- *   → chkRisk → remoteLogin → 票据回调 → OAuth 授权 → /home → 收集 Cookie
- *
- * 注意：验证码/风控触发时无法全自动，会抛 LoginException 带 code。
- * v2 中这条路径仅作为 HuaweiApi 自动重登的后备；主登录路径是 LoginScreen 的 WebView。
- *
- * 从原项目 FindDeviceTracker 完全迁移，保持业务逻辑一致性。
+ * 华为云账号登录（账密直连路径）。
  */
 class HuaweiAuth(private val store: CookieStore) {
 
@@ -179,7 +171,12 @@ class HuaweiAuth(private val store: CookieStore) {
                 .build())
             .build()
         val text = client.newCall(req).execute().use { it.body?.string().orEmpty() }
-        gson.fromJson(text, JsonObject::class.java) ?: JsonObject()
+        try {
+            val parsed = JsonParser.parseString(text)
+            if (parsed != null && parsed.isJsonObject) parsed.asJsonObject else JsonObject()
+        } catch (e: Exception) {
+            JsonObject()
+        }
     }
 
     private suspend fun get(url: String, headers: Headers): String = withContext(Dispatchers.IO) {
@@ -210,5 +207,8 @@ class HuaweiAuth(private val store: CookieStore) {
         return if ("@" in n) n else "0086$n"
     }
 
-    private fun JsonObject.optString(k: String): String = this.get(k)?.asString ?: ""
+    private fun JsonObject.optString(k: String): String =
+        this.get(k)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
+            try { it.asString } catch (e: Exception) { "" }
+        } ?: ""
 }
