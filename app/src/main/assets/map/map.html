@@ -5,27 +5,55 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
 <link rel="stylesheet" href="leaflet.css" />
 <style>
-  html, body, #map { margin:0; padding:0; width:100%; height:100%; }
-  #map { background:#F5F5F5; }
-  .leaflet-container { font-family: -apple-system, system-ui, sans-serif; }
+  html, body, #map { margin:0; padding:0; width:100%; height:100%; background:#F5F5F5; }
+  .leaflet-container { font-family: -apple-system, system-ui, sans-serif; background:#F5F5F5; }
+  body.dark, body.dark #map, body.dark .leaflet-container { background:#1E1E1E; }
 
-  /* 克制风格 HUD：墨绿主色，低调阴影，不抢视觉 */
+  /* HUD 浮层 */
   #hud {
     position:absolute; z-index:1000; left:12px; bottom:16px;
     background:rgba(255,255,255,.96); border-radius:12px; padding:10px 14px;
     box-shadow:0 1px 6px rgba(0,0,0,.12); font-size:12.5px; line-height:1.55;
-    max-width:70%; color:#1A1A1A;
+    max-width:75%; color:#1A1A1A; pointer-events:none;
+    transition: background-color .2s, color .2s;
   }
   #hud b { color:#2E5A44; font-size:13.5px; }
-  #hud.dark { background:rgba(30,30,30,.95); color:#F0F0F0; }
-  #hud.dark b { color:#8BC4A9; }
+  body.dark #hud { background:rgba(30,30,30,.95); color:#F0F0F0; box-shadow:0 1px 8px rgba(0,0,0,.35); }
+  body.dark #hud b { color:#8BC4A9; }
 
-  /* 常去地点簇状气泡：数字 + 半透明圆，替代原来堆叠的离散热力点 */
+  /* 自定义设备当前位置 Marker（纯 CSS，无需外置图片资源） */
+  .device-marker-container {
+    width: 28px; height: 28px; position: relative;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .device-marker-pulse {
+    position: absolute; width: 28px; height: 28px;
+    background: rgba(46,90,68,.35); border-radius: 50%;
+    animation: marker-pulse 2.2s infinite cubic-bezier(.215,.61,.355,1);
+  }
+  .device-marker-core {
+    position: absolute; width: 14px; height: 14px;
+    background: #2E5A44; border: 2.5px solid #FFFFFF;
+    border-radius: 50%; box-shadow: 0 1px 5px rgba(0,0,0,.3);
+  }
+  body.dark .device-marker-pulse { background: rgba(139,196,169,.4); }
+  body.dark .device-marker-core { background: #5A8F78; border-color: #1E1E1E; }
+
+  @keyframes marker-pulse {
+    0% { transform: scale(.5); opacity: .9; }
+    70% { transform: scale(1.6); opacity: 0; }
+    100% { transform: scale(1.6); opacity: 0; }
+  }
+
+  /* 常去地点簇状气泡：数字 + 半透明圆 */
   .cluster-bubble {
     display:flex; align-items:center; justify-content:center;
     font-weight:600; font-size:12px; color:#fff;
-    background:rgba(46,90,68,.82); border:2px solid rgba(255,255,255,.9);
+    background:rgba(46,90,68,.85); border:2px solid rgba(255,255,255,.9);
     border-radius:50%; box-shadow:0 1px 4px rgba(0,0,0,.25);
+  }
+  body.dark .cluster-bubble {
+    background:rgba(90,143,120,.9); border-color:rgba(30,30,30,.9);
   }
 </style>
 </head>
@@ -35,7 +63,7 @@
 <script src="leaflet.js"></script>
 <script>
 // ====== 高德瓦片（GCJ02，与华为云坐标一致，免 Key）======
-var map = L.map('map', { zoomControl:true, preferCanvas:true }).setView([39.9, 116.4], 13);
+var map = L.map('map', { zoomControl:false, preferCanvas:true }).setView([39.9, 116.4], 14);
 L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', {
   subdomains: '1234', maxZoom: 18, minZoom: 3, attribution: '高德地图'
 }).addTo(map);
@@ -43,86 +71,95 @@ L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scal
 var marker = null;           // 设备当前点
 var fullTrackLine = null;    // 完整历史轨迹（淡色底）
 var highlightLine = null;    // 时间轴选中时段的高亮轨迹段
-var hullLayer = null;        // 活动范围凸包（半透明色块，不用描边多边形）
+var hullLayer = null;        // 活动范围凸包（半透明色块）
 var bubbleLayers = [];       // 常去地点簇状气泡
 var hud = document.getElementById('hud');
 
-function setHud(html){ hud.innerHTML = html; }
+function setHud(html){ if (hud) hud.innerHTML = html; }
 
-/** 切换深浅色（供 App 主题联动）。mode: 'light' | 'dark' */
+/** 切换深浅色 */
 window.setTheme = function(mode){
-  if (mode === 'dark') hud.classList.add('dark');
-  else hud.classList.remove('dark');
+  if (mode === 'dark') document.body.classList.add('dark');
+  else document.body.classList.remove('dark');
 };
 
-// ====== JS 接口（由原生通过 evaluateJavascript 调用）======
+var deviceIcon = L.divIcon({
+  className: '',
+  html: '<div class="device-marker-container"><div class="device-marker-pulse"></div><div class="device-marker-core"></div></div>',
+  iconSize: [28, 28],
+  iconAnchor: [14, 14]
+});
 
 /** 更新设备当前位置。lat/lng 为 GCJ02。 */
 window.updateDevice = function(lat, lng, label, timeStr, accuracy){
   lat = Number(lat); lng = Number(lng);
   if (isNaN(lat) || isNaN(lng)) return;
   if (!marker) {
-    marker = L.marker([lat, lng]).addTo(map);
-    marker.bindPopup(label || '设备');
+    marker = L.marker([lat, lng], {icon: deviceIcon}).addTo(map);
   } else {
     marker.setLatLng([lat, lng]);
   }
   map.panTo([lat, lng]);
+  map.invalidateSize();
   var acc = (accuracy && accuracy > 0) ? (' · 精度 ' + Math.round(accuracy) + 'm') : '';
   setHud('<b>' + (label || '设备') + '</b><br>' + lat.toFixed(5) + ', ' + lng.toFixed(5) +
          acc + (timeStr ? '<br>更新：' + timeStr : ''));
 };
 
-/** 绘制完整历史轨迹折线（淡色底）。points = [[lat,lng], ...] GCJ02。 */
+/** 绘制完整历史轨迹折线。points = [[lat,lng], ...] GCJ02。 */
 window.drawTrack = function(pointsJson){
-  var pts = JSON.parse(pointsJson);
-  if (fullTrackLine) map.removeLayer(fullTrackLine);
+  var pts = [];
+  try { pts = JSON.parse(pointsJson); } catch (e){}
+  if (fullTrackLine) { map.removeLayer(fullTrackLine); fullTrackLine = null; }
   if (!pts || pts.length < 2) return;
-  fullTrackLine = L.polyline(pts, {color:'#5A8F78', weight:3, opacity:.45}).addTo(map);
+  fullTrackLine = L.polyline(pts, {color:'#5A8F78', weight:3, opacity:.5}).addTo(map);
 };
 
 /**
- * 高亮时间轴选中时段的轨迹段（用于按天回放拖动联动）。
- * points = [[lat,lng], ...] GCJ02，截止到拖动位置的轨迹点。
+ * 高亮时间轴选中时段的轨迹段。
+ * points = [[lat,lng], ...] GCJ02。
  */
 window.highlightTrack = function(pointsJson){
-  var pts = JSON.parse(pointsJson);
-  if (highlightLine) map.removeLayer(highlightLine);
+  var pts = [];
+  try { pts = JSON.parse(pointsJson); } catch (e){}
+  if (highlightLine) { map.removeLayer(highlightLine); highlightLine = null; }
   if (!pts || pts.length < 2) return;
-  highlightLine = L.polyline(pts, {color:'#2E5A44', weight:4, opacity:.9}).addTo(map);
+  highlightLine = L.polyline(pts, {color:'#2E5A44', weight:4.5, opacity:.95}).addTo(map);
   var last = pts[pts.length - 1];
-  if (marker) marker.setLatLng(last); else marker = L.marker(last).addTo(map);
+  if (marker) marker.setLatLng(last);
+  else marker = L.marker(last, {icon: deviceIcon}).addTo(map);
   map.panTo(last);
 };
 
-/** 绘制活动范围凸包：半透明色块叠加，不用生硬描边。hull = [[lat,lng], ...]。 */
+/** 绘制活动范围凸包。hull = [[lat,lng], ...] GCJ02。 */
 window.drawHull = function(hullJson){
-  var pts = JSON.parse(hullJson);
-  if (hullLayer) map.removeLayer(hullLayer);
+  var pts = [];
+  try { pts = JSON.parse(hullJson); } catch (e){}
+  if (hullLayer) { map.removeLayer(hullLayer); hullLayer = null; }
   if (!pts || pts.length < 3) return;
   hullLayer = L.polygon(pts, {
-    color:'#5A8F78', weight:1, opacity:.35,
-    fillColor:'#8BC4A9', fillOpacity:.18
+    color:'#5A8F78', weight:1.5, opacity:.45,
+    fillColor:'#8BC4A9', fillOpacity:.2
   }).addTo(map);
 };
 
 /**
- * 绘制常去地点簇状气泡：气泡大小按到访次数，气泡上直接显示数字。
- * 替代原来大量离散点堆叠的热力点做法（视觉易显脏）。
- * bubbles = [{lat,lng,visitCount,radiusMeters}, ...]。
+ * 绘制常去地点簇状气泡。bubbles = [{lat,lng,visitCount,radiusMeters}, ...] GCJ02。
  */
 window.drawBubbles = function(bubblesJson){
-  var arr = JSON.parse(bubblesJson);
+  var arr = [];
+  try { arr = JSON.parse(bubblesJson); } catch (e){}
   bubbleLayers.forEach(function(l){ map.removeLayer(l); });
   bubbleLayers = [];
   if (!arr || !arr.length) return;
   arr.forEach(function(p){
-    var size = Math.min(48, 24 + Math.log2((p.visitCount||1)+1) * 6);
+    var size = Math.min(46, 24 + Math.log2((p.visitCount||1)+1) * 6);
     var icon = L.divIcon({
       className: '',
       html: '<div class="cluster-bubble" style="width:' + size + 'px;height:' + size + 'px;">' +
             (p.visitCount || '') + '</div>',
-      iconSize: [size, size]
+      iconSize: [size, size],
+      iconAnchor: [size/2, size/2]
     });
     var m = L.marker([p.lat, p.lng], {icon: icon}).addTo(map);
     bubbleLayers.push(m);
@@ -139,6 +176,10 @@ window.clearAll = function(){
   bubbleLayers = [];
   setHud('暂无定位数据');
 };
+
+// 触发一次视图刷新
+window.addEventListener('resize', function(){ map.invalidateSize(); });
+setTimeout(function(){ map.invalidateSize(); }, 300);
 
 setHud('地图就绪，等待定位数据…');
 </script>

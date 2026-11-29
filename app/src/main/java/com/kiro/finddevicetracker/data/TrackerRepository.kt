@@ -20,7 +20,7 @@ data class RefreshResult(
     val geofenceEvents: List<String> = emptyList()
 )
 
-/** 把网络、数据库、围栏逻辑串起来的仓库。从原项目迁移并扩展活动范围/免打扰相关查询。 */
+/** 把网络、数据库、围栏逻辑串起来的仓库。 */
 class TrackerRepository(context: Context) {
     private val appContext = context.applicationContext
     private val dao = TrackerDatabase.get(context).dao()
@@ -30,8 +30,7 @@ class TrackerRepository(context: Context) {
     suspend fun refreshDevices(): Result<List<Device>> = try {
         val list = api.getDevices()
         val old = dao.devices().associate { it.key to (it.trackEnabled to it.notifyEnabled) }
-        dao.clearDevices()
-        dao.saveDevices(list.map {
+        val entities = list.map {
             val (track, notify) = old[it.key] ?: (true to false)
             it.trackEnabled = track
             it.notifyEnabled = notify
@@ -42,7 +41,8 @@ class TrackerRepository(context: Context) {
                 ownerName = it.ownerName,
                 trackEnabled = track, notifyEnabled = notify
             )
-        })
+        }
+        dao.replaceDevices(entities)
         Result.success(list)
     } catch (e: Exception) {
         Result.failure(e)
@@ -62,12 +62,14 @@ class TrackerRepository(context: Context) {
     suspend fun setNotifyEnabled(key: String, enabled: Boolean) = dao.setNotifyEnabled(key, enabled)
 
     private suspend fun saveFix(device: Device, fix: com.kiro.finddevicetracker.net.LocateFix): TrackPoint {
+        val wgsLat = fix.wgsLat ?: CoordConverter.gcj02ToWgs84(fix.gcjLat, fix.gcjLng).lat
+        val wgsLng = fix.wgsLng ?: CoordConverter.gcj02ToWgs84(fix.gcjLat, fix.gcjLng).lng
         val point = TrackPoint(
             deviceId = device.key,
             time = fix.time,
             gcjLat = fix.gcjLat, gcjLng = fix.gcjLng,
-            wgsLat = fix.wgsLat ?: fix.gcjLat,
-            wgsLng = fix.wgsLng ?: fix.gcjLng,
+            wgsLat = wgsLat,
+            wgsLng = wgsLng,
             accuracy = fix.accuracy,
             battery = fix.battery
         )
@@ -162,7 +164,7 @@ class TrackerRepository(context: Context) {
         return out
     }
 
-    /** 供地图页使用的聚合数据（坐标为 GCJ02，直接喂高德瓦片）。 */
+    /** 供地图页使用的聚合数据（坐标统一为 GCJ02，与高德底图坐标一致）。 */
     data class MapData(
         val latest: TrackPoint?,
         val trackGcj02: List<Pair<Double, Double>>,
@@ -180,7 +182,11 @@ class TrackerRepository(context: Context) {
             val g = CoordConverter.wgs84ToGcj02(it.lat, it.lng)
             g.lat to g.lng
         }
-        val bubbles = RangeCalculator.clusterBubbles(pts)
+        // 聚类算法基于 WGS84 距离计算，输出到地图展示前需将气泡中心转换为 GCJ02
+        val bubbles = RangeCalculator.clusterBubbles(pts).map { b ->
+            val g = CoordConverter.wgs84ToGcj02(b.lat, b.lng)
+            b.copy(lat = g.lat, lng = g.lng)
+        }
         return MapData(dao.lastPoint(deviceKey), track, hullGcj, bubbles)
     }
 
@@ -214,19 +220,18 @@ class TrackerRepository(context: Context) {
     suspend fun deleteDoNotDisturbTime(id: Long) = dao.deleteDoNotDisturbTime(id)
 
     /** 判断此刻该设备是否处于免打扰时间段内。 */
-    private suspend fun isInDoNotDisturb(deviceKey: String): Boolean {
+    suspend fun isInDoNotDisturb(deviceKey: String, calendar: java.util.Calendar = java.util.Calendar.getInstance()): Boolean {
         val rules = dao.doNotDisturbTimes(deviceKey).filter { it.enabled }
         if (rules.isEmpty()) return false
-        val cal = java.util.Calendar.getInstance()
-        val weekday = cal.get(java.util.Calendar.DAY_OF_WEEK) - 1 // 0=周日
-        val minutesNow = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)
+        val weekday = calendar.get(java.util.Calendar.DAY_OF_WEEK) - 1 // 0=周日
+        val minutesNow = calendar.get(java.util.Calendar.HOUR_OF_DAY) * 60 + calendar.get(java.util.Calendar.MINUTE)
         return rules.any { r ->
             val days = r.weekdays.split(",").mapNotNull { it.toIntOrNull() }
             if (weekday !in days) return@any false
             val start = r.startHour * 60 + r.startMinute
             val end = r.endHour * 60 + r.endMinute
             if (start <= end) minutesNow in start..end
-            else minutesNow >= start || minutesNow <= end // 跨午夜
+            else minutesNow >= start || minutesNow <= end // 跨午夜（例如 22:00 ~ 07:00）
         }
     }
 

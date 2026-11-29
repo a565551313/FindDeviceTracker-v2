@@ -58,7 +58,7 @@ data class GeofenceEvent(
     val time: Long
 )
 
-// 新增：免打扰时间段
+// 免打扰时间段
 @Entity(tableName = "do_not_disturb_times")
 data class DoNotDisturbTime(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -82,6 +82,12 @@ interface TrackerDao {
 
     @Query("DELETE FROM devices")
     suspend fun clearDevices()
+
+    @Transaction
+    suspend fun replaceDevices(list: List<DeviceEntity>) {
+        clearDevices()
+        saveDevices(list)
+    }
 
     @Query("UPDATE devices SET trackEnabled = :enabled WHERE key = :key")
     suspend fun setTrackEnabled(key: String, enabled: Boolean)

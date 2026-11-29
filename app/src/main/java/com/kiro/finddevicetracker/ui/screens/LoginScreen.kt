@@ -7,8 +7,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -18,17 +16,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.kiro.finddevicetracker.net.CookieStore
-import com.kiro.finddevicetracker.ui.theme.FindDeviceTheme
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * 登录页：唯一登录路径是 WebView，但包装成"原生登录体验"：
+ * 登录页：WebView 包装的原生体验：
  * - 隐藏浏览器外壳（无地址栏/工具栏），自定义标题栏
  * - Loading 骨架盖住网页加载闪烁
- * - 自动跳转登录表单页，检测到 USER_ID 后自动进入主界面（无需手动确认）
+ * - 自动跳转登录表单页，检测到可用登录态后自动进入主界面
  * - 注入 CSS 隐藏扫码登录等无关入口，只留账号密码表单；验证码保持原生交互
- * - 文案不出现"网页/WebView/Cookie"等技术词汇，失败态用人话提示
  */
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class)
@@ -41,9 +39,10 @@ fun LoginScreen(
     var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var loginSucceeded by remember { mutableStateOf(false) }
+    var cookiePollJob by remember { mutableStateOf<Job?>(null) }
     val store = remember { CookieStore(context) }
 
-    // 隐藏华为登录页上扫码登录、广告位等无关元素，只留账号密码表单；验证码保持原生交互
+    // 隐藏华为登录页上扫码登录、广告位等无关元素，只留账号密码表单
     val hideNoiseCss = """
         (function(){
             var style = document.createElement('style');
@@ -51,6 +50,12 @@ fun LoginScreen(
             document.head.appendChild(style);
         })();
     """.trimIndent()
+
+    DisposableEffect(Unit) {
+        onDispose {
+            cookiePollJob?.cancel()
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -79,23 +84,30 @@ fun LoginScreen(
                         override fun onPageFinished(view: WebView?, url: String?) {
                             super.onPageFinished(view, url)
                             isLoading = false
-                            // 注入 CSS，去掉无关登录入口，保持视觉克制
+                            // 注入 CSS 去掉无关入口
                             view?.evaluateJavascript(hideNoiseCss, null)
 
-                            // 轮询检测 Cookie 是否已含 USER_ID，检测到即自动完成登录
-                            scope.launch {
-                                while (!loginSucceeded) {
-                                    val cookie = CookieManager.getInstance().getCookie(url)
-                                    if (cookie != null && CookieStore.parseCookie(cookie).keys
-                                            .any { it.equals("USER_ID", ignoreCase = true) }
-                                    ) {
-                                        loginSucceeded = true
-                                        store.mergeCookies(CookieStore.parseCookie(cookie))
-                                        delay(400)
-                                        onLoginSuccess()
-                                        break
+                            // 单一 Job 管理 Cookie 检测，避免重复创建多个轮询协程
+                            if (cookiePollJob?.isActive != true && !loginSucceeded) {
+                                cookiePollJob = scope.launch {
+                                    while (isActive && !loginSucceeded) {
+                                        val cookieMgr = CookieManager.getInstance()
+                                        val c1 = cookieMgr.getCookie(url)
+                                        val c2 = cookieMgr.getCookie("https://cloud.huawei.com")
+                                        val combined = buildMap {
+                                            if (c1 != null) putAll(CookieStore.parseCookie(c1))
+                                            if (c2 != null) putAll(CookieStore.parseCookie(c2))
+                                        }
+
+                                        if (combined.keys.any { it.equals("USER_ID", ignoreCase = true) }) {
+                                            loginSucceeded = true
+                                            store.mergeCookies(combined)
+                                            delay(400)
+                                            onLoginSuccess()
+                                            break
+                                        }
+                                        delay(1000)
                                     }
-                                    delay(1000)
                                 }
                             }
                         }
@@ -122,14 +134,14 @@ fun LoginScreen(
                         ): Boolean = false
                     }
 
-                    // 直接跳转到登录表单页，不停留在华为首页让用户自己找入口
+                    // 直接跳转到登录表单页
                     webView.loadUrl("https://cloud.huawei.com/webFindPhone.html")
                     webView
                 },
                 modifier = Modifier.fillMaxSize()
             )
 
-            // 自定义 Loading 遮罩，盖住网页刷新白屏闪烁
+            // 自定义 Loading 遮罩
             AnimatedVisibility(
                 visible = isLoading,
                 enter = fadeIn(),
@@ -153,7 +165,7 @@ fun LoginScreen(
                 }
             }
 
-            // 失败态：人话提示，不暴露错误码
+            // 失败态
             errorMessage?.let { msg ->
                 Box(
                     modifier = Modifier
