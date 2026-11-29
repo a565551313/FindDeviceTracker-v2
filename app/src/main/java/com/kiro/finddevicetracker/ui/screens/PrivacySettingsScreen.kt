@@ -1,5 +1,7 @@
 package com.kiro.finddevicetracker.ui.screens
 
+import android.webkit.CookieManager
+import android.webkit.WebStorage
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -73,7 +75,11 @@ fun PrivacySettingsScreen(
             text = { Text("清除后需要重新登录才能继续使用。") },
             confirmButton = {
                 TextButton(onClick = {
-                    store.clearSession()
+                    store.clearAllAuth()
+                    val cookieMgr = CookieManager.getInstance()
+                    cookieMgr.removeAllCookies(null)
+                    cookieMgr.flush()
+                    WebStorage.getInstance().deleteAllData()
                     showClearConfirm = false
                 }) { Text("清除") }
             },

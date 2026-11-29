@@ -9,8 +9,6 @@ import android.content.SharedPreferences
  * 会话与账号的加密存储。
  * - Cookie/账号密码存 EncryptedSharedPreferences（密钥在 Android Keystore）。
  * - 每次请求前校验 Cookie 必备字段，失效则触发自动重登。
- *
- * 从原项目 FindDeviceTracker 完全迁移，保持业务逻辑一致性。
  */
 class CookieStore(context: Context) {
     private val prefs: SharedPreferences = run {
@@ -50,25 +48,21 @@ class CookieStore(context: Context) {
         get() = prefs.getInt(KEY_INTERVAL, 15)
         set(value) = prefs.edit().putInt(KEY_INTERVAL, value).apply()
 
-    // v2 新增：主题模式 "light" / "dark" / "system"
     var themeMode: String
         get() = prefs.getString(KEY_THEME_MODE, "system") ?: "system"
         set(value) = prefs.edit().putString(KEY_THEME_MODE, value).apply()
 
-    // v2 新增：自动刷新默认间隔（秒）
     var autoRefreshSeconds: Int
         get() = prefs.getInt(KEY_AUTO_REFRESH_SEC, 10)
         set(value) = prefs.edit().putInt(KEY_AUTO_REFRESH_SEC, value).apply()
 
     /**
      * Cookie 是否可用：会话 id + CSRF + user 三类缺一不可。
-     * 参考逆向实现 cookie_is_usable()。
      */
     fun isCookieUsable(): Boolean {
         val names = parseCookie(cookieHeader).keys.map { it.lowercase() }
         val hasSession = names.any { it in setOf("jsessionid", "hwwafsesid", "token", "sessionid", "sid") }
         val hasCsrf = names.any { it in setOf("csrftoken", "hicloud_csrf", "csrf_token", "xsrf-token", "_csrf", "csrf") }
-        // 业务接口头 userId 必须是 USER_ID；loginID 只是登录标识，不能替代。
         val hasUser = names.any { it in setOf("user_id", "userid", "uid") }
         return hasSession && hasCsrf && hasUser
     }
@@ -84,6 +78,14 @@ class CookieStore(context: Context) {
 
     fun clearSession() {
         prefs.edit().remove(KEY_COOKIE).apply()
+    }
+
+    fun clearAllAuth() {
+        prefs.edit()
+            .remove(KEY_COOKIE)
+            .remove(KEY_ACCOUNT)
+            .remove(KEY_PASSWORD)
+            .apply()
     }
 
     /** 把服务端新下发的 Cookie 合并进现有 Cookie 头（同名覆盖）。 */

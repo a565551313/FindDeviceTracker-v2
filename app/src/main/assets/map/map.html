@@ -62,9 +62,10 @@
 <div id="hud">正在加载地图…</div>
 <script src="leaflet.js"></script>
 <script>
-// ====== 高德瓦片（GCJ02，与华为云坐标一致，免 Key）======
+// ====== 高德矢量底图瓦片（GCJ02，与华为云坐标一致）======
 var map = L.map('map', { zoomControl:false, preferCanvas:true }).setView([39.9, 116.4], 14);
-L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', {
+
+L.tileLayer('https://wprd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=7&x={x}&y={y}&z={z}', {
   subdomains: '1234', maxZoom: 18, minZoom: 3, attribution: '高德地图'
 }).addTo(map);
 
@@ -90,38 +91,42 @@ var deviceIcon = L.divIcon({
   iconAnchor: [14, 14]
 });
 
+function parseData(data) {
+  if (data === null || data === undefined) return null;
+  if (typeof data === 'string') {
+    try { return JSON.parse(data); } catch (e) { return null; }
+  }
+  return data;
+}
+
 /** 更新设备当前位置。lat/lng 为 GCJ02。 */
 window.updateDevice = function(lat, lng, label, timeStr, accuracy){
   lat = Number(lat); lng = Number(lng);
-  if (isNaN(lat) || isNaN(lng)) return;
+  if (isNaN(lat) || isNaN(lng) || (lat === 0 && lng === 0)) return;
   if (!marker) {
     marker = L.marker([lat, lng], {icon: deviceIcon}).addTo(map);
   } else {
     marker.setLatLng([lat, lng]);
   }
-  map.panTo([lat, lng]);
+  map.setView([lat, lng], Math.max(map.getZoom(), 15));
   map.invalidateSize();
   var acc = (accuracy && accuracy > 0) ? (' · 精度 ' + Math.round(accuracy) + 'm') : '';
   setHud('<b>' + (label || '设备') + '</b><br>' + lat.toFixed(5) + ', ' + lng.toFixed(5) +
          acc + (timeStr ? '<br>更新：' + timeStr : ''));
 };
 
-/** 绘制完整历史轨迹折线。points = [[lat,lng], ...] GCJ02。 */
-window.drawTrack = function(pointsJson){
-  var pts = [];
-  try { pts = JSON.parse(pointsJson); } catch (e){}
+/** 绘制完整历史轨迹折线。 */
+window.drawTrack = function(pointsData){
+  var pts = parseData(pointsData) || [];
   if (fullTrackLine) { map.removeLayer(fullTrackLine); fullTrackLine = null; }
   if (!pts || pts.length < 2) return;
-  fullTrackLine = L.polyline(pts, {color:'#5A8F78', weight:3, opacity:.5}).addTo(map);
+  fullTrackLine = L.polyline(pts, {color:'#5A8F78', weight:3.5, opacity:.55}).addTo(map);
+  map.invalidateSize();
 };
 
-/**
- * 高亮时间轴选中时段的轨迹段。
- * points = [[lat,lng], ...] GCJ02。
- */
-window.highlightTrack = function(pointsJson){
-  var pts = [];
-  try { pts = JSON.parse(pointsJson); } catch (e){}
+/** 高亮时间轴选中时段的轨迹段。 */
+window.highlightTrack = function(pointsData){
+  var pts = parseData(pointsData) || [];
   if (highlightLine) { map.removeLayer(highlightLine); highlightLine = null; }
   if (!pts || pts.length < 2) return;
   highlightLine = L.polyline(pts, {color:'#2E5A44', weight:4.5, opacity:.95}).addTo(map);
@@ -131,24 +136,21 @@ window.highlightTrack = function(pointsJson){
   map.panTo(last);
 };
 
-/** 绘制活动范围凸包。hull = [[lat,lng], ...] GCJ02。 */
-window.drawHull = function(hullJson){
-  var pts = [];
-  try { pts = JSON.parse(hullJson); } catch (e){}
+/** 绘制活动范围凸包。 */
+window.drawHull = function(hullData){
+  var pts = parseData(hullData) || [];
   if (hullLayer) { map.removeLayer(hullLayer); hullLayer = null; }
   if (!pts || pts.length < 3) return;
   hullLayer = L.polygon(pts, {
     color:'#5A8F78', weight:1.5, opacity:.45,
     fillColor:'#8BC4A9', fillOpacity:.2
   }).addTo(map);
+  map.invalidateSize();
 };
 
-/**
- * 绘制常去地点簇状气泡。bubbles = [{lat,lng,visitCount,radiusMeters}, ...] GCJ02。
- */
-window.drawBubbles = function(bubblesJson){
-  var arr = [];
-  try { arr = JSON.parse(bubblesJson); } catch (e){}
+/** 绘制常去地点簇状气泡。 */
+window.drawBubbles = function(bubblesData){
+  var arr = parseData(bubblesData) || [];
   bubbleLayers.forEach(function(l){ map.removeLayer(l); });
   bubbleLayers = [];
   if (!arr || !arr.length) return;
@@ -164,6 +166,7 @@ window.drawBubbles = function(bubblesJson){
     var m = L.marker([p.lat, p.lng], {icon: icon}).addTo(map);
     bubbleLayers.push(m);
   });
+  map.invalidateSize();
 };
 
 /** 清空所有图层。 */
@@ -177,9 +180,9 @@ window.clearAll = function(){
   setHud('暂无定位数据');
 };
 
-// 触发一次视图刷新
 window.addEventListener('resize', function(){ map.invalidateSize(); });
-setTimeout(function(){ map.invalidateSize(); }, 300);
+setTimeout(function(){ map.invalidateSize(); }, 200);
+setTimeout(function(){ map.invalidateSize(); }, 600);
 
 setHud('地图就绪，等待定位数据…');
 </script>

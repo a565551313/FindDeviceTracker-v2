@@ -1,5 +1,7 @@
 package com.kiro.finddevicetracker.ui.navigation
 
+import android.webkit.CookieManager
+import android.webkit.WebStorage
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
@@ -17,6 +19,17 @@ fun FindDeviceApp(
     val context = LocalContext.current
     val navController = rememberNavController()
     val store = remember { CookieStore(context) }
+
+    fun performLogout() {
+        store.clearAllAuth()
+        val cookieMgr = CookieManager.getInstance()
+        cookieMgr.removeAllCookies(null)
+        cookieMgr.flush()
+        WebStorage.getInstance().deleteAllData()
+        navController.navigate(Screen.Login.route) {
+            popUpTo(0) { inclusive = true }
+        }
+    }
 
     // 已登录则跳过登录页，首次冷启动直达首页
     val startDestination = if (store.isCookieUsable()) Screen.Home.route else Screen.Login.route
@@ -47,6 +60,9 @@ fun FindDeviceApp(
                 },
                 onSettingsClick = {
                     navController.navigate(Screen.Settings.route)
+                },
+                onNavigateToLogin = {
+                    performLogout()
                 }
             )
         }
@@ -60,6 +76,9 @@ fun FindDeviceApp(
                 onNavigateUp = { navController.navigateUp() },
                 onActivityRangeClick = {
                     navController.navigate(Screen.ActivityRange.createRoute(deviceKey))
+                },
+                onNavigateToLogin = {
+                    performLogout()
                 }
             )
         }
@@ -89,11 +108,7 @@ fun FindDeviceApp(
                     navController.navigate(Screen.About.route)
                 },
                 onLogout = {
-                    // 退出登录：清空本地会话，回到登录页并清空回退栈
-                    store.clearSession()
-                    navController.navigate(Screen.Login.route) {
-                        popUpTo(0) { inclusive = true }
-                    }
+                    performLogout()
                 }
             )
         }

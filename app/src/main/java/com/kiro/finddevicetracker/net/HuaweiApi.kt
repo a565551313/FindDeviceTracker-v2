@@ -3,6 +3,7 @@ package com.kiro.finddevicetracker.net
 import com.kiro.finddevicetracker.coord.CoordConverter
 import com.google.gson.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -34,7 +35,9 @@ class HuaweiApi(private val store: CookieStore) {
     private suspend fun executeWithRetry(path: String, body: RequestBody, retried: Boolean = false): JsonObject {
         if (!store.isCookieUsable() && !retried) {
             val filled = tryEnsureUserId(path)
-            if (!filled) reloginOrThrow()
+            if (!filled && store.account.isNotEmpty() && store.password.isNotEmpty()) {
+                reloginOrThrow()
+            }
         }
         val req = Request.Builder()
             .url(HuaweiConstants.BASE_URL + path)
@@ -45,8 +48,11 @@ class HuaweiApi(private val store: CookieStore) {
             resp.code to resp.body?.string().orEmpty()
         }
         if (status == 401 || status == 403) {
-            if (!retried) { reloginOrThrow(); return executeWithRetry(path, body, true) }
-            throw AuthExpiredException("会话失效（HTTP $status）")
+            if (!retried && store.account.isNotEmpty() && store.password.isNotEmpty()) {
+                reloginOrThrow()
+                return executeWithRetry(path, body, true)
+            }
+            throw AuthExpiredException("登录会话已过期，请重新登录")
         }
         val parsed = try {
             JsonParser.parseString(text)
@@ -60,8 +66,11 @@ class HuaweiApi(private val store: CookieStore) {
         val code = obj.optInt("code", -1)
         val errInfo = obj.optStr("info")
         if (code == 990 || code == 401) {
-            if (!retried) { reloginOrThrow(); return executeWithRetry(path, body, true) }
-            throw AuthExpiredException("登录态无效（code $code）：$errInfo")
+            if (!retried && store.account.isNotEmpty() && store.password.isNotEmpty()) {
+                reloginOrThrow()
+                return executeWithRetry(path, body, true)
+            }
+            throw AuthExpiredException("登录状态已过期，请重新登录")
         }
         return obj
     }
@@ -102,12 +111,12 @@ class HuaweiApi(private val store: CookieStore) {
 
     private suspend fun reloginOrThrow() {
         if (store.account.isEmpty() || store.password.isEmpty()) {
-            throw AuthExpiredException("登录态失效，且未保存账号密码，请重新登录")
+            throw AuthExpiredException("登录状态已过期，请重新登录")
         }
         try {
             auth.login(store.account, store.password)
         } catch (e: LoginException) {
-            throw AuthExpiredException("自动重登失败：${e.message}")
+            throw AuthExpiredException("自动重新登录失败：${e.message}")
         }
     }
 
@@ -138,7 +147,8 @@ class HuaweiApi(private val store: CookieStore) {
                 "portalType" to 0,
                 "deviceType" to 0
             ))
-            if (obj.optInt("code", -1) != 0) continue
+            val code = obj.optInt("code", -1)
+            if (code != 0 && code != 1) continue
             obj.optJsonArray("deviceList")?.forEach { el ->
                 val d = el.optJsonObject() ?: return@forEach
                 val id = d.optStr("deviceId")
@@ -156,7 +166,8 @@ class HuaweiApi(private val store: CookieStore) {
             }
         }
         val shared = post(HuaweiConstants.EP_SHARE_GRANTS, mapOf("traceId" to HuaweiConstants.traceId()))
-        if (shared.optInt("code", -1) == 0) {
+        val sharedCode = shared.optInt("code", -1)
+        if (sharedCode == 0 || sharedCode == 1) {
             shared.optJsonArray("shareGrantInfoList")?.forEach { el ->
                 val g = el.optJsonObject() ?: return@forEach
                 val id = g.optStr("senderDeviceId")
@@ -181,7 +192,8 @@ class HuaweiApi(private val store: CookieStore) {
     /** 下发定位命令。返回是否成功。 */
     suspend fun locate(device: Device): Boolean {
         val obj = post(HuaweiConstants.EP_LOCATE, locatePayload(device))
-        return obj.optInt("code", -1) == 0
+        val code = obj.optInt("code", -1)
+        return code == 0 || code == 1
     }
 
     /** 查询定位结果（单次）。 */
@@ -190,17 +202,17 @@ class HuaweiApi(private val store: CookieStore) {
 
     /**
      * 轻量刷新：只查询云端最新定位结果，不下发 locate 唤醒设备。
-     * 对应官方地图页的"自动刷新"——省电、可高频轮询。
      */
     suspend fun pollLatest(device: Device): LocateFix? {
-        for (seq in 0..2) {
+        for (seq in 0..3) {
             val obj = query(device, seq)
             val code = obj.optInt("code", -1)
             if (code == 0 || code == 1) {
                 parseLocate(obj)?.let { return it }
-            } else if (code == 990) {
-                throw AuthExpiredException("会话失效 code 990")
+            } else if (code == 990 || code == 401) {
+                throw AuthExpiredException("登录状态已过期，请重新登录")
             }
+            if (seq < 3) delay(1000)
         }
         return null
     }
@@ -209,7 +221,7 @@ class HuaweiApi(private val store: CookieStore) {
      * 完整定位：locate → 轮询 query，最多 30 秒、每 2 秒一次。
      */
     suspend fun locateAndWait(device: Device, timeoutMs: Long = 30_000): LocateFix? {
-        if (!locate(device)) return null
+        locate(device)
         val deadline = System.currentTimeMillis() + timeoutMs
         var seq = 0
         while (System.currentTimeMillis() < deadline) {
@@ -218,15 +230,11 @@ class HuaweiApi(private val store: CookieStore) {
             if (code == 0 || code == 1) {
                 val fix = parseLocate(obj)
                 if (fix != null) return fix
-                val exe = obj.optStr("exeResult")
-                if (exe == "0") return null
-            } else if (code == 990) {
-                throw AuthExpiredException("会话失效 code 990")
-            } else if (code == -1) {
-                return null
+            } else if (code == 990 || code == 401) {
+                throw AuthExpiredException("登录状态已过期，请重新登录")
             }
             seq++
-            kotlinx.coroutines.delay(2000)
+            delay(2000)
         }
         return null
     }
@@ -254,31 +262,46 @@ class HuaweiApi(private val store: CookieStore) {
 
     /** 解析定位结果为 LocateFix（云端返回 GCJ02，同步算好 WGS84）。 */
     private fun parseLocate(obj: JsonObject): LocateFix? {
-        val info = obj.optJsonObject("locateInfo") ?: return null
+        val info = obj.optJsonObject("locateInfo") ?: obj
         val coord = info.optJsonObject("coordinateInfo")
-        val batteryStatus = info.optJsonObject("batteryStatus")
+        val batteryStatus = info.optJsonObject("batteryStatus") ?: obj.optJsonObject("batteryStatus")
 
-        var lat = coord?.optDouble("latitude") ?: info.optDouble("latitude")
-        var lng = coord?.optDouble("longitude") ?: info.optDouble("longitude")
-        val wLat = info.optDouble("latitude_WGS")
-        val wLng = info.optDouble("longitude_WGS")
+        var lat = coord?.optDouble("latitude") 
+            ?: info.optDouble("latitude") 
+            ?: info.optDouble("lat")
+        var lng = coord?.optDouble("longitude") 
+            ?: info.optDouble("longitude") 
+            ?: info.optDouble("lng")
+        val wLat = coord?.optDouble("latitude_WGS") ?: info.optDouble("latitude_WGS")
+        val wLng = coord?.optDouble("longitude_WGS") ?: info.optDouble("longitude_WGS")
+
         if ((lat == null || lng == null) && wLat != null && wLng != null) {
             val g = CoordConverter.wgs84ToGcj02(wLat, wLng)
             lat = g.lat; lng = g.lng
         }
-        if (lat == null || lng == null) return null
+        if (lat == null || lng == null || (lat == 0.0 && lng == 0.0)) return null
+
         val wgs = if (wLat != null && wLng != null) wLat to wLng
             else CoordConverter.gcj02ToWgs84(lat, lng).let { it.lat to it.lng }
-        val batt = (batteryStatus?.optInt("percentage", -1)
-            ?: info.optInt("battery", -1)).takeIf { it >= 0 }
-        val time = (coord?.optLong("time") ?: info.optLong("executeTime")
-            ?: info.optLong("locateTime")) ?: System.currentTimeMillis()
+
+        val batt = (batteryStatus?.optInt("percentage", -1)?.takeIf { it >= 0 }
+            ?: batteryStatus?.optInt("battery", -1)?.takeIf { it >= 0 }
+            ?: info.optInt("battery", -1).takeIf { it >= 0 })
+
+        val time = (coord?.optLong("time") 
+            ?: coord?.optLong("locateTime")
+            ?: info.optLong("executeTime")
+            ?: info.optLong("locateTime")
+            ?: info.optLong("time")) ?: System.currentTimeMillis()
 
         val charging = batteryStatus?.get("isCharging")?.takeIf { it.isJsonPrimitive }?.let {
             try { it.asBoolean } catch (e: Exception) { null }
+        } ?: info.get("isCharging")?.takeIf { it.isJsonPrimitive }?.let {
+            try { it.asBoolean } catch (e: Exception) { null }
         }
-        val screenLocked = info.get("isLockScreen")?.takeIf { it.isJsonPrimitive }?.let {
-            try { it.asString == "1" } catch (e: Exception) { null }
+
+        val screenLocked = (info.get("isLockScreen") ?: obj.get("isLockScreen"))?.takeIf { it.isJsonPrimitive }?.let {
+            try { it.asString == "1" || it.asBoolean } catch (e: Exception) { null }
         }
 
         return LocateFix(
@@ -309,16 +332,16 @@ class HuaweiApi(private val store: CookieStore) {
 
     private fun JsonObject.optInt(k: String, default: Int): Int =
         this.get(k)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
-            try { it.asInt } catch (e: Exception) { default }
+            it.asString.toIntOrNull() ?: try { it.asInt } catch (e: Exception) { default }
         } ?: default
 
     private fun JsonObject.optDouble(k: String): Double? =
         this.get(k)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
-            try { it.asDouble } catch (e: Exception) { null }
+            it.asString.toDoubleOrNull() ?: try { it.asDouble } catch (e: Exception) { null }
         }
 
     private fun JsonObject.optLong(k: String): Long? =
         this.get(k)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
-            try { it.asLong } catch (e: Exception) { null }
+            it.asString.toLongOrNull() ?: try { it.asLong } catch (e: Exception) { null }
         }
 }

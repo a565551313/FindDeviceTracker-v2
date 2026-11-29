@@ -30,9 +30,9 @@ import kotlinx.coroutines.launch
 
 /**
  * 设备详情页（单设备视角）：
- * - 地图嵌入（WebView + Leaflet + 高德瓦片），三个独立图层开关：当前位置 / 历史轨迹 / 活动范围
+ * - 地图嵌入（WebView + Leaflet + 高德矢量瓦片）
+ * - 三个独立图层开关：当前位置 / 历史轨迹 / 活动范围
  * - 底部响应式滚动卡片：设备状态、定位操作、按天时间轴回放、活动范围快捷入口
- * - "立即定位"（唤醒设备）与"自动刷新"（只读云端最新结果，不唤醒设备）明确分离
  */
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class)
@@ -41,7 +41,8 @@ fun DeviceDetailScreen(
     deviceKey: String,
     themeMode: String = "system",
     onNavigateUp: () -> Unit,
-    onActivityRangeClick: () -> Unit
+    onActivityRangeClick: () -> Unit,
+    onNavigateToLogin: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val repo = remember { repositoryOf(context) }
@@ -60,6 +61,7 @@ fun DeviceDetailScreen(
     var isLocating by remember { mutableStateOf(false) }
     var isAutoRefresh by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var isAuthExpired by remember { mutableStateOf(false) }
 
     var timelineExpanded by remember { mutableStateOf(false) }
     var timelineProgress by remember { mutableStateOf(1f) } // 0..1，1 表示回放到最新
@@ -78,26 +80,28 @@ fun DeviceDetailScreen(
 
             if (showCurrentLocation) {
                 mapData.latest?.let {
+                    val nameJson = gson.toJson(d.name)
                     wv.evaluateJavascript(
-                        "updateDevice(${it.gcjLat}, ${it.gcjLng}, '${d.name}', '', ${it.accuracy ?: 0})", null
+                        "updateDevice(${it.gcjLat}, ${it.gcjLng}, $nameJson, '', ${it.accuracy ?: 0})", null
                     )
                 }
             }
             if (showTrack) {
-                wv.evaluateJavascript("drawTrack('${gson.toJson(mapData.trackGcj02.map { listOf(it.first, it.second) })}')", null)
+                val trackJson = gson.toJson(mapData.trackGcj02.map { listOf(it.first, it.second) })
+                wv.evaluateJavascript("drawTrack($trackJson)", null)
             } else {
-                wv.evaluateJavascript("drawTrack('[]')", null)
+                wv.evaluateJavascript("drawTrack([])", null)
             }
             if (showRange) {
-                wv.evaluateJavascript("drawHull('${gson.toJson(mapData.hullGcj02.map { listOf(it.first, it.second) })}')", null)
-                wv.evaluateJavascript(
-                    "drawBubbles('${gson.toJson(mapData.bubbles.map {
-                        mapOf("lat" to it.lat, "lng" to it.lng, "visitCount" to it.visitCount, "radiusMeters" to it.radiusMeters)
-                    })}')", null
-                )
+                val hullJson = gson.toJson(mapData.hullGcj02.map { listOf(it.first, it.second) })
+                wv.evaluateJavascript("drawHull($hullJson)", null)
+                val bubblesJson = gson.toJson(mapData.bubbles.map {
+                    mapOf("lat" to it.lat, "lng" to it.lng, "visitCount" to it.visitCount, "radiusMeters" to it.radiusMeters)
+                })
+                wv.evaluateJavascript("drawBubbles($bubblesJson)", null)
             } else {
-                wv.evaluateJavascript("drawHull('[]')", null)
-                wv.evaluateJavascript("drawBubbles('[]')", null)
+                wv.evaluateJavascript("drawHull([])", null)
+                wv.evaluateJavascript("drawBubbles([])", null)
             }
         }
         // 为时间轴回放准备当天轨迹点
@@ -127,6 +131,9 @@ fun DeviceDetailScreen(
             device?.let { d ->
                 val result = repo.pollOnce(d)
                 statusMessage = result.message
+                if (result.message.contains("登录") || result.message.contains("失效") || result.message.contains("过期")) {
+                    isAuthExpired = true
+                }
             }
             refreshMapLayers()
             delay(10_000)
@@ -138,9 +145,8 @@ fun DeviceDetailScreen(
         if (dayPoints.isEmpty()) return
         val count = (dayPoints.size * progress).toInt().coerceIn(1, dayPoints.size)
         val subset = dayPoints.take(count)
-        webViewRef?.evaluateJavascript(
-            "highlightTrack('${gson.toJson(subset.map { listOf(it.gcjLat, it.gcjLng) })}')", null
-        )
+        val highlightJson = gson.toJson(subset.map { listOf(it.gcjLat, it.gcjLng) })
+        webViewRef?.evaluateJavascript("highlightTrack($highlightJson)", null)
     }
 
     val currentDevice = device
@@ -200,7 +206,11 @@ fun DeviceDetailScreen(
                         settings.loadWithOverviewMode = true
                         settings.useWideViewPort = true
                         settings.allowFileAccess = true
+                        settings.allowContentAccess = true
+                        settings.allowFileAccessFromFileURLs = true
+                        settings.allowUniversalAccessFromFileURLs = true
                         settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        settings.cacheMode = WebSettings.LOAD_DEFAULT
 
                         webChromeClient = object : android.webkit.WebChromeClient() {
                             override fun onConsoleMessage(msg: android.webkit.ConsoleMessage): Boolean {
@@ -232,6 +242,29 @@ fun DeviceDetailScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                if (isAuthExpired) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "登录状态已过期，请重新登录",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            TextButton(onClick = onNavigateToLogin) {
+                                Text("去登录")
+                            }
+                        }
+                    }
+                }
+
                 // 图层开关
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -379,8 +412,12 @@ fun DeviceDetailScreen(
                             onClick = {
                                 scope.launch {
                                     isLocating = true
+                                    isAuthExpired = false
                                     val result = repo.locateAndRecord(currentDevice)
                                     statusMessage = result.message
+                                    if (result.message.contains("登录") || result.message.contains("失效") || result.message.contains("过期")) {
+                                        isAuthExpired = true
+                                    }
                                     refreshMapLayers()
                                     isLocating = false
                                 }

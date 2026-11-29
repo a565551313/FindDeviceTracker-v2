@@ -21,14 +21,14 @@ import kotlinx.coroutines.launch
 /**
  * 首页（设备总览）：登录后进入，设备为中心的导航入口。
  * 按分组展示："我的设备" + 按联系人分组的"XX共享给我"。
- * 空状态：首次使用/账号下无设备时给出引导，而不是空白页。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     onDeviceClick: (String) -> Unit,
     onActivityRangeClick: (String) -> Unit,
-    onSettingsClick: () -> Unit
+    onSettingsClick: () -> Unit,
+    onNavigateToLogin: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val repo = remember { repositoryOf(context) }
@@ -38,9 +38,11 @@ fun HomeScreen(
     var isLoading by remember { mutableStateOf(true) }
     var isRefreshing by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf<String?>(null) }
+    var isAuthExpired by remember { mutableStateOf(false) }
 
     suspend fun load(forceRefresh: Boolean) {
         loadError = null
+        isAuthExpired = false
         val cached = repo.cachedDevices()
         if (cached.isNotEmpty() && !forceRefresh) {
             devices = cached
@@ -50,8 +52,10 @@ fun HomeScreen(
         repo.refreshDevices().fold(
             onSuccess = { devices = it },
             onFailure = { e ->
-                // 刷新失败但有缓存时，先展示缓存，仅提示错误
                 if (cached.isNotEmpty()) devices = cached
+                if (e is AuthExpiredException || e.message?.contains("990") == true || e.message?.contains("401") == true) {
+                    isAuthExpired = true
+                }
                 loadError = friendlyError(e)
             }
         )
@@ -101,14 +105,24 @@ fun HomeScreen(
             devices.isEmpty() -> Box(
                 modifier = Modifier.fillMaxSize().padding(paddingValues)
             ) {
-                EmptyState(
-                    icon = Icons.Default.PhoneAndroid,
-                    title = if (loadError != null) "暂时无法获取设备" else "还没有设备",
-                    description = loadError
-                        ?: "登录账号下没有找到可用设备，确认账号下有已绑定的设备后，下拉重试",
-                    actionLabel = "重新获取",
-                    onAction = { scope.launch { isRefreshing = true; load(true); isRefreshing = false } }
-                )
+                if (isAuthExpired) {
+                    EmptyState(
+                        icon = Icons.Default.Lock,
+                        title = "登录状态已过期",
+                        description = "华为账号登录会话已失效，请重新登录以同步设备列表",
+                        actionLabel = "重新登录",
+                        onAction = onNavigateToLogin
+                    )
+                } else {
+                    EmptyState(
+                        icon = Icons.Default.PhoneAndroid,
+                        title = if (loadError != null) "暂时无法获取设备" else "还没有设备",
+                        description = loadError
+                            ?: "登录账号下没有找到可用设备，确认账号下有已绑定的设备后，点击刷新重试",
+                        actionLabel = "重新获取",
+                        onAction = { scope.launch { isRefreshing = true; load(true); isRefreshing = false } }
+                    )
+                }
             }
 
             else -> LazyColumn(
@@ -116,6 +130,31 @@ fun HomeScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(vertical = 16.dp)
             ) {
+                if (isAuthExpired) {
+                    item {
+                        Surface(
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "登录态已失效，无法获取最新位置",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                TextButton(onClick = onNavigateToLogin) {
+                                    Text("重新登录")
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (myDevices.isNotEmpty()) {
                     item {
                         Text(
