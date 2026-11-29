@@ -7,6 +7,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,8 +26,8 @@ import kotlinx.coroutines.launch
 /**
  * 登录页：WebView 包装的原生体验：
  * - 隐藏浏览器外壳（无地址栏/工具栏），自定义标题栏
- * - Loading 骨架盖住网页加载闪烁
- * - 自动跳转登录表单页，检测到可用登录态后自动进入主界面
+ * - 进入页面时清空旧会话 Cookie，防止残留过期状态陷入死循环
+ * - 自动跳转登录表单页，检测到有效登录态后自动进入主界面
  * - 注入 CSS 隐藏扫码登录等无关入口，只留账号密码表单；验证码保持原生交互
  */
 @SuppressLint("SetJavaScriptEnabled")
@@ -40,6 +42,7 @@ fun LoginScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var loginSucceeded by remember { mutableStateOf(false) }
     var cookiePollJob by remember { mutableStateOf<Job?>(null) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
     val store = remember { CookieStore(context) }
 
     // 隐藏华为登录页上扫码登录、广告位等无关元素，只留账号密码表单
@@ -51,6 +54,26 @@ fun LoginScreen(
         })();
     """.trimIndent()
 
+    fun resetAndReloadWebView(wv: WebView?) {
+        store.clearAllAuth()
+        val cookieMgr = CookieManager.getInstance()
+        cookieMgr.removeAllCookies(null)
+        cookieMgr.flush()
+        WebStorage.getInstance().deleteAllData()
+        wv?.clearCache(true)
+        wv?.clearHistory()
+        wv?.loadUrl("https://cloud.huawei.com/webFindPhone.html")
+    }
+
+    LaunchedEffect(Unit) {
+        // 进入登录页面时清除旧 Cookie，确保用户可输入新凭据
+        val cookieMgr = CookieManager.getInstance()
+        cookieMgr.removeAllCookies(null)
+        cookieMgr.flush()
+        WebStorage.getInstance().deleteAllData()
+        store.clearAllAuth()
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             cookiePollJob?.cancel()
@@ -60,7 +83,16 @@ fun LoginScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("登录华为账号", fontWeight = FontWeight.SemiBold) }
+                title = { Text("登录华为账号", fontWeight = FontWeight.SemiBold) },
+                actions = {
+                    IconButton(onClick = {
+                        isLoading = true
+                        errorMessage = null
+                        resetAndReloadWebView(webViewRef)
+                    }) {
+                        Icon(Icons.Default.Refresh, contentDescription = "刷新重置")
+                    }
+                }
             )
         }
     ) { paddingValues ->
@@ -72,6 +104,7 @@ fun LoginScreen(
             AndroidView(
                 factory = { ctx ->
                     val webView = WebView(ctx)
+                    webViewRef = webView
                     val webSettings = webView.settings
                     webSettings.javaScriptEnabled = true
                     webSettings.domStorageEnabled = true
@@ -79,12 +112,12 @@ fun LoginScreen(
                     webSettings.useWideViewPort = true
                     webSettings.displayZoomControls = false
                     webSettings.builtInZoomControls = false
+                    webSettings.cacheMode = WebSettings.LOAD_NO_CACHE
 
                     webView.webViewClient = object : WebViewClient() {
                         override fun onPageFinished(view: WebView?, url: String?) {
                             super.onPageFinished(view, url)
                             isLoading = false
-                            // 注入 CSS 去掉无关入口
                             view?.evaluateJavascript(hideNoiseCss, null)
 
                             // 单一 Job 管理 Cookie 检测，避免重复创建多个轮询协程
@@ -94,15 +127,18 @@ fun LoginScreen(
                                         val cookieMgr = CookieManager.getInstance()
                                         val c1 = cookieMgr.getCookie(url)
                                         val c2 = cookieMgr.getCookie("https://cloud.huawei.com")
+                                        val c3 = cookieMgr.getCookie("https://id1.cloud.huawei.com")
                                         val combined = buildMap {
                                             if (c1 != null) putAll(CookieStore.parseCookie(c1))
                                             if (c2 != null) putAll(CookieStore.parseCookie(c2))
+                                            if (c3 != null) putAll(CookieStore.parseCookie(c3))
                                         }
 
-                                        if (combined.keys.any { it.equals("USER_ID", ignoreCase = true) }) {
+                                        val hasUserId = combined.keys.any { it.equals("USER_ID", ignoreCase = true) }
+                                        if (hasUserId) {
                                             loginSucceeded = true
                                             store.mergeCookies(combined)
-                                            delay(400)
+                                            delay(500)
                                             onLoginSuccess()
                                             break
                                         }
@@ -124,7 +160,7 @@ fun LoginScreen(
                         ) {
                             super.onReceivedError(view, request, error)
                             if (request?.isForMainFrame == true) {
-                                errorMessage = "登录遇到问题，请重试"
+                                errorMessage = "加载登录页面失败，请检查网络后重试"
                             }
                         }
 
@@ -134,8 +170,7 @@ fun LoginScreen(
                         ): Boolean = false
                     }
 
-                    // 直接跳转到登录表单页
-                    webView.loadUrl("https://cloud.huawei.com/webFindPhone.html")
+                    resetAndReloadWebView(webView)
                     webView
                 },
                 modifier = Modifier.fillMaxSize()
@@ -183,6 +218,7 @@ fun LoginScreen(
                         Button(onClick = {
                             errorMessage = null
                             isLoading = true
+                            resetAndReloadWebView(webViewRef)
                         }) {
                             Text("重试")
                         }
