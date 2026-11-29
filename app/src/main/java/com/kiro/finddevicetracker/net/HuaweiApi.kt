@@ -1,8 +1,7 @@
 package com.kiro.finddevicetracker.net
 
 import com.kiro.finddevicetracker.coord.CoordConverter
-import com.google.gson.Gson
-import com.google.gson.JsonObject
+import com.google.gson.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.*
@@ -15,8 +14,6 @@ import java.util.concurrent.TimeUnit
  * - 使用会话 Cookie 鉴权。
  * - 检测到 code=990 / HTTP 401/403 时自动重新登录（账密已存）并重试一次。
  * - 账密未存或登录触发验证码时抛 AuthExpiredException，UI 提示重新登录。
- *
- * 从原项目 FindDeviceTracker 完全迁移，保持业务逻辑一致性，不改动接口协议。
  */
 class HuaweiApi(private val store: CookieStore) {
 
@@ -51,13 +48,17 @@ class HuaweiApi(private val store: CookieStore) {
             if (!retried) { reloginOrThrow(); return executeWithRetry(path, body, true) }
             throw AuthExpiredException("会话失效（HTTP $status）")
         }
-        val obj = try {
-            gson.fromJson(text, JsonObject::class.java)
+        val parsed = try {
+            JsonParser.parseString(text)
         } catch (e: Exception) {
-            throw RuntimeException("响应非 JSON（登录态可能已失效): ${text.take(120)}")
-        } ?: throw AuthExpiredException("空响应")
-        val code = obj.get("code")?.asInt ?: -1
-        val errInfo = obj.get("info")?.asString ?: ""
+            throw RuntimeException("响应非 JSON（登录态可能已失效）: ${text.take(120)}")
+        }
+        if (parsed == null || !parsed.isJsonObject) {
+            throw RuntimeException("响应非 JSON 对象（登录态可能已失效）: ${text.take(120)}")
+        }
+        val obj = parsed.asJsonObject
+        val code = obj.optInt("code", -1)
+        val errInfo = obj.optStr("info")
         if (code == 990 || code == 401) {
             if (!retried) { reloginOrThrow(); return executeWithRetry(path, body, true) }
             throw AuthExpiredException("登录态无效（code $code）：$errInfo")
@@ -137,9 +138,9 @@ class HuaweiApi(private val store: CookieStore) {
                 "portalType" to 0,
                 "deviceType" to 0
             ))
-            if (obj.get("code")?.asInt != 0) continue
-            obj.getAsJsonArray("deviceList")?.forEach { el ->
-                val d = el.asJsonObject
+            if (obj.optInt("code", -1) != 0) continue
+            obj.optJsonArray("deviceList")?.forEach { el ->
+                val d = el.optJsonObject() ?: return@forEach
                 val id = d.optStr("deviceId")
                 if (id.isEmpty()) return@forEach
                 own.add(Device(
@@ -155,9 +156,9 @@ class HuaweiApi(private val store: CookieStore) {
             }
         }
         val shared = post(HuaweiConstants.EP_SHARE_GRANTS, mapOf("traceId" to HuaweiConstants.traceId()))
-        if (shared.get("code")?.asInt == 0) {
-            shared.getAsJsonArray("shareGrantInfoList")?.forEach { el ->
-                val g = el.asJsonObject
+        if (shared.optInt("code", -1) == 0) {
+            shared.optJsonArray("shareGrantInfoList")?.forEach { el ->
+                val g = el.optJsonObject() ?: return@forEach
                 val id = g.optStr("senderDeviceId")
                 val sender = g.optStr("senderUserId")
                 if (id.isEmpty() || sender.isEmpty()) return@forEach
@@ -180,7 +181,7 @@ class HuaweiApi(private val store: CookieStore) {
     /** 下发定位命令。返回是否成功。 */
     suspend fun locate(device: Device): Boolean {
         val obj = post(HuaweiConstants.EP_LOCATE, locatePayload(device))
-        return obj.get("code")?.asInt == 0
+        return obj.optInt("code", -1) == 0
     }
 
     /** 查询定位结果（单次）。 */
@@ -194,7 +195,7 @@ class HuaweiApi(private val store: CookieStore) {
     suspend fun pollLatest(device: Device): LocateFix? {
         for (seq in 0..2) {
             val obj = query(device, seq)
-            val code = obj.get("code")?.asInt ?: -1
+            val code = obj.optInt("code", -1)
             if (code == 0 || code == 1) {
                 parseLocate(obj)?.let { return it }
             } else if (code == 990) {
@@ -213,7 +214,7 @@ class HuaweiApi(private val store: CookieStore) {
         var seq = 0
         while (System.currentTimeMillis() < deadline) {
             val obj = query(device, seq)
-            val code = obj.get("code")?.asInt ?: -1
+            val code = obj.optInt("code", -1)
             if (code == 0 || code == 1) {
                 val fix = parseLocate(obj)
                 if (fix != null) return fix
@@ -253,8 +254,10 @@ class HuaweiApi(private val store: CookieStore) {
 
     /** 解析定位结果为 LocateFix（云端返回 GCJ02，同步算好 WGS84）。 */
     private fun parseLocate(obj: JsonObject): LocateFix? {
-        val info = obj.getAsJsonObject("locateInfo") ?: return null
-        val coord = info.getAsJsonObject("coordinateInfo")
+        val info = obj.optJsonObject("locateInfo") ?: return null
+        val coord = info.optJsonObject("coordinateInfo")
+        val batteryStatus = info.optJsonObject("batteryStatus")
+
         var lat = coord?.optDouble("latitude") ?: info.optDouble("latitude")
         var lng = coord?.optDouble("longitude") ?: info.optDouble("longitude")
         val wLat = info.optDouble("latitude_WGS")
@@ -266,34 +269,56 @@ class HuaweiApi(private val store: CookieStore) {
         if (lat == null || lng == null) return null
         val wgs = if (wLat != null && wLng != null) wLat to wLng
             else CoordConverter.gcj02ToWgs84(lat, lng).let { it.lat to it.lng }
-        val batt = (info.getAsJsonObject("batteryStatus")?.optInt("percentage", -1)
+        val batt = (batteryStatus?.optInt("percentage", -1)
             ?: info.optInt("battery", -1)).takeIf { it >= 0 }
         val time = (coord?.optLong("time") ?: info.optLong("executeTime")
             ?: info.optLong("locateTime")) ?: System.currentTimeMillis()
+
+        val charging = batteryStatus?.get("isCharging")?.takeIf { it.isJsonPrimitive }?.let {
+            try { it.asBoolean } catch (e: Exception) { null }
+        }
+        val screenLocked = info.get("isLockScreen")?.takeIf { it.isJsonPrimitive }?.let {
+            try { it.asString == "1" } catch (e: Exception) { null }
+        }
+
         return LocateFix(
             gcjLat = lat, gcjLng = lng,
             wgsLat = wgs.first, wgsLng = wgs.second,
             accuracy = coord?.optDouble("accuracy") ?: info.optDouble("accuracy"),
             battery = batt,
-            charging = info.getAsJsonObject("batteryStatus")?.get("isCharging")?.asBoolean,
-            screenLocked = info.get("isLockScreen")?.asString?.let { it == "1" },
+            charging = charging,
+            screenLocked = screenLocked,
             time = time,
             exResult = obj.optStr("exeResult").ifEmpty { info.optStr("exeResult") }.ifEmpty { null }
         )
     }
 
+    private fun JsonObject.optJsonObject(k: String): JsonObject? =
+        this.get(k)?.takeIf { !it.isJsonNull && it.isJsonObject }?.asJsonObject
+
+    private fun JsonObject.optJsonArray(k: String): JsonArray? =
+        this.get(k)?.takeIf { !it.isJsonNull && it.isJsonArray }?.asJsonArray
+
+    private fun JsonElement.optJsonObject(): JsonObject? =
+        this.takeIf { !it.isJsonNull && it.isJsonObject }?.asJsonObject
+
     private fun JsonObject.optStr(k: String): String =
-        this.get(k)?.takeIf { !it.isJsonNull }?.asString ?: ""
+        this.get(k)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
+            try { it.asString } catch (e: Exception) { "" }
+        } ?: ""
+
     private fun JsonObject.optInt(k: String, default: Int): Int =
-        this.get(k)?.takeIf { !it.isJsonNull }?.let {
+        this.get(k)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
             try { it.asInt } catch (e: Exception) { default }
         } ?: default
+
     private fun JsonObject.optDouble(k: String): Double? =
-        this.get(k)?.takeIf { !it.isJsonNull }?.let {
+        this.get(k)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
             try { it.asDouble } catch (e: Exception) { null }
         }
+
     private fun JsonObject.optLong(k: String): Long? =
-        this.get(k)?.takeIf { !it.isJsonNull }?.let {
+        this.get(k)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
             try { it.asLong } catch (e: Exception) { null }
         }
 }
