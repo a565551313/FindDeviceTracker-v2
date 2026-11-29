@@ -7,8 +7,8 @@ import com.kiro.finddevicetracker.data.TrackerRepository
 import java.util.concurrent.TimeUnit
 
 /**
- * 周期定位任务。间隔由用户在设置里配置（默认 15 分钟，最小 5 分钟防限流）。
- * 从原项目完全迁移。
+ * 周期定位任务。
+ * 间隔由用户在设置里配置（WorkManager 底层硬性要求最小周期为 15 分钟）。
  */
 class LocateWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
@@ -27,7 +27,8 @@ class LocateWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         const val UNIQUE_NAME = "periodic_locate"
 
         fun schedule(context: Context, intervalMinutes: Int) {
-            val minutes = intervalMinutes.coerceAtLeast(5).toLong()
+            // Android WorkManager 周期任务最小间隔为 15 分钟（PeriodicWorkRequest.MIN_PERIODIC_INTERVAL_MILLIS）
+            val minutes = intervalMinutes.coerceAtLeast(15).toLong()
             val req = PeriodicWorkRequestBuilder<LocateWorker>(minutes, TimeUnit.MINUTES)
                 .setConstraints(
                     Constraints.Builder()

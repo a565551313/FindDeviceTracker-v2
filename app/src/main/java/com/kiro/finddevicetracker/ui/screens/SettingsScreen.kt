@@ -16,11 +16,12 @@ import com.kiro.finddevicetracker.net.CookieStore
 
 /**
  * "我的"页：账号信息 + 全局设置（主题、采样间隔）+ 登录状态与重新登录入口。
- * Cookie 过期（约7天有效期）时，这里是重新登录的直接入口，而不是让用户自己摸索设置路径。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
+    themeMode: String = "system",
+    onThemeModeChanged: (String) -> Unit = {},
     onNavigateUp: () -> Unit,
     onNotificationSettingsClick: () -> Unit,
     onPrivacySettingsClick: () -> Unit,
@@ -30,8 +31,7 @@ fun SettingsScreen(
     val context = LocalContext.current
     val store = remember { CookieStore(context) }
 
-    var themeMode by remember { mutableStateOf(store.themeMode) }
-    var intervalMinutes by remember { mutableStateOf(store.intervalMinutes) }
+    var intervalMinutes by remember { mutableStateOf(store.intervalMinutes.coerceAtLeast(15)) }
     val isLoggedIn = remember { store.isCookieUsable() }
 
     Scaffold(
@@ -57,12 +57,13 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             if (isLoggedIn) "已登录华为账号" else "登录状态已过期",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
+                        Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             if (isLoggedIn) "设备位置与轨迹正常同步中" else "请重新登录以继续查看设备位置",
                             style = MaterialTheme.typography.bodySmall,
@@ -85,7 +86,7 @@ fun SettingsScreen(
                         listOf("light" to "浅色", "dark" to "深色", "system" to "跟随系统").forEach { (value, label) ->
                             FilterChip(
                                 selected = themeMode == value,
-                                onClick = { themeMode = value; store.themeMode = value },
+                                onClick = { onThemeModeChanged(value) },
                                 label = { Text(label) }
                             )
                         }
@@ -107,11 +108,11 @@ fun SettingsScreen(
                             intervalMinutes = it.toInt()
                             store.intervalMinutes = it.toInt()
                         },
-                        valueRange = 5f..720f,
+                        valueRange = 15f..720f,
                         steps = 0
                     )
                     Text(
-                        "5–720 分钟，间隔越短越耗电",
+                        "15–720 分钟（Android 后台定时任务最小间隔 15 分钟）",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

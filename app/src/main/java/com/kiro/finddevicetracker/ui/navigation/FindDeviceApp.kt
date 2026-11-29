@@ -10,7 +10,10 @@ import com.kiro.finddevicetracker.net.CookieStore
 import com.kiro.finddevicetracker.ui.screens.*
 
 @Composable
-fun FindDeviceApp() {
+fun FindDeviceApp(
+    themeMode: String = "system",
+    onThemeModeChanged: (String) -> Unit = {}
+) {
     val context = LocalContext.current
     val navController = rememberNavController()
     val store = remember { CookieStore(context) }
@@ -53,6 +56,7 @@ fun FindDeviceApp() {
             val deviceKey = backStackEntry.arguments?.getString("deviceKey") ?: ""
             DeviceDetailScreen(
                 deviceKey = deviceKey,
+                themeMode = themeMode,
                 onNavigateUp = { navController.navigateUp() },
                 onActivityRangeClick = {
                     navController.navigate(Screen.ActivityRange.createRoute(deviceKey))
@@ -72,6 +76,8 @@ fun FindDeviceApp() {
         // 设置页（我的）
         composable(Screen.Settings.route) {
             SettingsScreen(
+                themeMode = themeMode,
+                onThemeModeChanged = onThemeModeChanged,
                 onNavigateUp = { navController.navigateUp() },
                 onNotificationSettingsClick = {
                     navController.navigate(Screen.NotificationSettings.route)
@@ -83,7 +89,7 @@ fun FindDeviceApp() {
                     navController.navigate(Screen.About.route)
                 },
                 onLogout = {
-                    // 退出登录 / 重新登录入口：清空本地会话，回到登录页并清空回退栈
+                    // 退出登录：清空本地会话，回到登录页并清空回退栈
                     store.clearSession()
                     navController.navigate(Screen.Login.route) {
                         popUpTo(0) { inclusive = true }
