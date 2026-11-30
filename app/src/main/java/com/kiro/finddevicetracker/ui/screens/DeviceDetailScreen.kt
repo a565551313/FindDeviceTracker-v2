@@ -1,9 +1,7 @@
 package com.kiro.finddevicetracker.ui.screens
 
 import android.annotation.SuppressLint
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.webkit.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,6 +16,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.WebViewAssetLoader
 import com.google.gson.Gson
 import com.kiro.finddevicetracker.net.Device
 import com.kiro.finddevicetracker.ui.components.BatteryIndicator
@@ -30,7 +29,7 @@ import kotlinx.coroutines.launch
 
 /**
  * 设备详情页（单设备视角）：
- * - 地图嵌入（WebView + Leaflet + 高德矢量瓦片）
+ * - 地图嵌入（WebViewAssetLoader + Leaflet + 高德瓦片）
  * - 三个独立图层开关：当前位置 / 历史轨迹 / 活动范围
  * - 底部响应式滚动卡片：设备状态、定位操作、按天时间轴回放、活动范围快捷入口
  */
@@ -67,23 +66,36 @@ fun DeviceDetailScreen(
     var timelineProgress by remember { mutableStateOf(1f) } // 0..1，1 表示回放到最新
     var dayPoints by remember { mutableStateOf<List<com.kiro.finddevicetracker.data.TrackPoint>>(emptyList()) }
 
+    val assetLoader = remember {
+        WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context))
+            .build()
+    }
+
     suspend fun loadDevice() {
-        device = repo.cachedDevices().firstOrNull { it.key == deviceKey }
+        var d = repo.cachedDevices().firstOrNull { it.key == deviceKey }
+        if (d == null) {
+            repo.refreshDevices()
+            d = repo.cachedDevices().firstOrNull { it.key == deviceKey }
+        }
+        device = d
     }
 
     suspend fun refreshMapLayers() {
         val d = device ?: return
         val mapData = repo.mapData(deviceKey)
         webViewRef?.takeIf { mapReady }?.let { wv ->
-            // 同步主题样式
             wv.evaluateJavascript("setTheme('${if (isDark) "dark" else "light"}')", null)
 
             if (showCurrentLocation) {
-                mapData.latest?.let {
+                if (mapData.latest != null) {
+                    val it = mapData.latest
                     val nameJson = gson.toJson(d.name)
                     wv.evaluateJavascript(
                         "updateDevice(${it.gcjLat}, ${it.gcjLng}, $nameJson, '', ${it.accuracy ?: 0})", null
                     )
+                } else {
+                    wv.evaluateJavascript("setHud('暂无该设备历史定位，请点击下方“立即定位”')", null)
                 }
             }
             if (showTrack) {
@@ -104,23 +116,16 @@ fun DeviceDetailScreen(
                 wv.evaluateJavascript("drawBubbles([])", null)
             }
         }
-        // 为时间轴回放准备当天轨迹点
         val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA).format(java.util.Date())
         dayPoints = repo.pointsByDay(deviceKey, 1)[today] ?: emptyList()
     }
 
     LaunchedEffect(deviceKey) {
         loadDevice()
-        refreshMapLayers()
     }
 
-    LaunchedEffect(showCurrentLocation, showTrack, showRange, isDark) {
-        refreshMapLayers()
-    }
-
-    LaunchedEffect(mapReady) {
-        if (mapReady) {
-            webViewRef?.evaluateJavascript("map.invalidateSize()", null)
+    LaunchedEffect(device, mapReady, showCurrentLocation, showTrack, showRange, isDark) {
+        if (device != null && mapReady) {
             refreshMapLayers()
         }
     }
@@ -154,7 +159,7 @@ fun DeviceDetailScreen(
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { Text("设备") },
+                    title = { Text("设备详情") },
                     navigationIcon = {
                         IconButton(onClick = onNavigateUp) {
                             Icon(Icons.Default.ArrowBack, contentDescription = "返回")
@@ -197,7 +202,7 @@ fun DeviceDetailScreen(
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
-            // 内嵌地图（WebView + Leaflet + 高德瓦片）
+            // 内嵌地图（WebViewAssetLoader HTTPS 协议加载）
             AndroidView(
                 factory = { ctx ->
                     WebView(ctx).apply {
@@ -207,8 +212,6 @@ fun DeviceDetailScreen(
                         settings.useWideViewPort = true
                         settings.allowFileAccess = true
                         settings.allowContentAccess = true
-                        settings.allowFileAccessFromFileURLs = true
-                        settings.allowUniversalAccessFromFileURLs = true
                         settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                         settings.cacheMode = WebSettings.LOAD_DEFAULT
 
@@ -219,12 +222,20 @@ fun DeviceDetailScreen(
                             }
                         }
                         webViewClient = object : WebViewClient() {
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): WebResourceResponse? {
+                                val url = request?.url ?: return null
+                                return assetLoader.shouldInterceptRequest(url)
+                            }
+
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
                                 mapReady = true
                             }
                         }
-                        loadUrl("file:///android_asset/map/map.html")
+                        loadUrl("https://appassets.androidplatform.net/assets/map/map.html")
                         webViewRef = this
                     }
                 },
