@@ -21,6 +21,17 @@
   body.dark #hud { background:rgba(30,30,30,.95); color:#F0F0F0; box-shadow:0 1px 8px rgba(0,0,0,.4); }
   body.dark #hud b { color:#8BC4A9; }
 
+  #tile-status {
+    position:absolute; z-index:1000; top:12px; left:50%; transform:translateX(-50%);
+    max-width:85%; box-sizing:border-box; padding:8px 12px; border-radius:10px;
+    background:rgba(255,255,255,.96); color:#1A1A1A; font:12px/1.5 system-ui,sans-serif;
+    box-shadow:0 1px 6px rgba(0,0,0,.15); text-align:center;
+  }
+  #tile-status[hidden], #retry-map[hidden] { display:none; }
+  #retry-map { margin-left:8px; border:0; background:transparent; color:#2E5A44; font:inherit; text-decoration:underline; }
+  body.dark #tile-status { background:rgba(30,30,30,.95); color:#F0F0F0; }
+  body.dark #retry-map { color:#8BC4A9; }
+
   /* 自定义设备当前位置 Marker */
   .device-marker-container {
     width: 32px; height: 32px; position: relative;
@@ -60,6 +71,7 @@
 <body>
 <div id="map"></div>
 <div id="hud">地图就绪，等待定位数据…</div>
+<div id="tile-status" role="status"><span id="tile-message">正在加载底图…</span><button id="retry-map" type="button" hidden>重试</button></div>
 <script src="leaflet.js"></script>
 <script>
 // 初始化 Leaflet 地图（禁用 preferCanvas 以免部分安卓机 Canvas 跨域污染）
@@ -68,12 +80,79 @@ var map = L.map('map', {
   attributionControl: false
 }).setView([39.9087, 116.3975], 14);
 
-// 高德地图在线瓦片（国内首选）
-var amapLayer = L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', {
-  subdomains: '1234',
-  maxZoom: 18,
-  minZoom: 3
-}).addTo(map);
+// 两条高德线路均使用 GCJ02，切换底图时设备点和轨迹仍保持对齐。
+var tileSources = [
+  'https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}',
+  'https://webst0{s}.is.autonavi.com/appmaptile?style=7&x={x}&y={y}&z={z}'
+];
+var amapLayer = null;
+var tileSourceIndex = 0;
+var tileTimer = null;
+var tileStatus = document.getElementById('tile-status');
+var tileMessage = document.getElementById('tile-message');
+var retryMap = document.getElementById('retry-map');
+
+function showTileStatus(message, canRetry) {
+  tileMessage.textContent = message;
+  retryMap.hidden = !canRetry;
+  tileStatus.hidden = !message;
+}
+
+function loadTileSource(index) {
+  clearTimeout(tileTimer);
+  if (amapLayer) {
+    // 先让 Leaflet 的 remove 事件解除地图监听，再清理瓦片事件。
+    map.removeLayer(amapLayer);
+    amapLayer.off();
+  }
+  tileSourceIndex = index;
+  var layer = L.tileLayer(tileSources[index], {subdomains:'1234', maxZoom:18, minZoom:3});
+  amapLayer = layer;
+  var loaded = 0;
+  var errors = 0;
+  var switching = false;
+
+  function failover() {
+    if (amapLayer !== layer || switching) return;
+    switching = true;
+    clearTimeout(tileTimer);
+    if (index + 1 < tileSources.length) {
+      // 脱离 Leaflet 当前的瓦片事件回调后再移除图层。
+      tileTimer = setTimeout(function() {
+        if (amapLayer === layer) loadTileSource(index + 1);
+      }, 0);
+    } else {
+      showTileStatus('底图加载失败，请检查网络后重试', true);
+    }
+  }
+
+  layer.on('loading', function() {
+    loaded = 0;
+    errors = 0;
+    switching = false;
+    clearTimeout(tileTimer);
+    showTileStatus(index === 0 ? '正在加载底图…' : '正在切换备用地图线路…', false);
+    // 某些网络一直挂起图片请求而不触发 tileerror，仍需限时切换。
+    tileTimer = setTimeout(failover, 8000);
+  });
+  layer.on('tileload', function() {
+    loaded++;
+    switching = false;
+    clearTimeout(tileTimer);
+    showTileStatus('', false);
+  });
+  layer.on('tileerror', function() { errors++; });
+  layer.on('load', function() {
+    if (loaded === 0 && errors > 0) failover();
+  });
+  layer.addTo(map);
+}
+
+retryMap.addEventListener('click', function() { loadTileSource(0); });
+window.addEventListener('online', function() {
+  if (!retryMap.hidden) loadTileSource(0);
+});
+loadTileSource(0);
 
 var marker = null;           // 设备当前点
 var fullTrackLine = null;    // 完整历史轨迹（淡色底）
@@ -189,6 +268,12 @@ window.clearAll = function(){
 window.addEventListener('resize', function(){ map.invalidateSize(); });
 setTimeout(function(){ map.invalidateSize(); }, 200);
 setTimeout(function(){ map.invalidateSize(); }, 800);
+
+// DOM 和地图接口已就绪即可接收定位数据，不必等待远程瓦片加载完成。
+window.isMapReady = true;
+if (window.MapHost && typeof window.MapHost.onReady === 'function') {
+  window.MapHost.onReady();
+}
 </script>
 </body>
 </html>

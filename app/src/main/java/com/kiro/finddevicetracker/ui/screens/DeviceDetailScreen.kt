@@ -52,6 +52,7 @@ fun DeviceDetailScreen(
     var device by remember { mutableStateOf<Device?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var mapReady by remember { mutableStateOf(false) }
+    var mapError by remember { mutableStateOf<String?>(null) }
 
     var showCurrentLocation by remember { mutableStateOf(true) }
     var showTrack by remember { mutableStateOf(false) }
@@ -122,6 +123,13 @@ fun DeviceDetailScreen(
 
     LaunchedEffect(deviceKey) {
         loadDevice()
+    }
+
+    LaunchedEffect(webViewRef, mapReady, mapError) {
+        if (webViewRef != null && !mapReady && mapError == null) {
+            delay(15_000)
+            if (!mapReady) mapError = "地图组件加载超时，请重试"
+        }
     }
 
     LaunchedEffect(device, mapReady, showCurrentLocation, showTrack, showRange, isDark) {
@@ -202,47 +210,110 @@ fun DeviceDetailScreen(
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
-            // 内嵌地图（WebViewAssetLoader HTTPS 协议加载）
-            AndroidView(
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.loadWithOverviewMode = true
-                        settings.useWideViewPort = true
-                        settings.allowFileAccess = true
-                        settings.allowContentAccess = true
-                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                        settings.cacheMode = WebSettings.LOAD_DEFAULT
+            // 本地地图接口就绪后立即注入数据，远程底图单独加载和重试。
+            Box(modifier = Modifier.fillMaxWidth().height(280.dp)) {
+                AndroidView(
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            val mapView = this
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.loadWithOverviewMode = true
+                            settings.useWideViewPort = true
+                            settings.cacheMode = WebSettings.LOAD_DEFAULT
 
-                        webChromeClient = object : android.webkit.WebChromeClient() {
-                            override fun onConsoleMessage(msg: android.webkit.ConsoleMessage): Boolean {
-                                android.util.Log.d("FDT_MAP_JS", "${msg.message()} [${msg.sourceId()}:${msg.lineNumber()}]")
-                                return true
+                            addJavascriptInterface(object {
+                                @JavascriptInterface
+                                fun onReady() {
+                                    mapView.post {
+                                        if (webViewRef === mapView) {
+                                            mapError = null
+                                            mapReady = true
+                                        }
+                                    }
+                                }
+                            }, "MapHost")
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
+                                    android.util.Log.d("FDT_MAP_JS", "${msg.message()} [${msg.sourceId()}:${msg.lineNumber()}]")
+                                    return true
+                                }
+                            }
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldInterceptRequest(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): WebResourceResponse? {
+                                    val url = request?.url ?: return null
+                                    return assetLoader.shouldInterceptRequest(url)
+                                }
+
+                                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                    if (webViewRef === view) {
+                                        mapReady = false
+                                        mapError = null
+                                    }
+                                }
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    view?.evaluateJavascript("window.isMapReady === true") { ready ->
+                                        if (webViewRef === view && ready == "true") {
+                                            mapError = null
+                                            mapReady = true
+                                        }
+                                    }
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: WebResourceError?
+                                ) {
+                                    if (webViewRef === view && request?.isForMainFrame == true) {
+                                        mapReady = false
+                                        mapError = "地图页面加载失败，请重试"
+                                        android.util.Log.e("FDT_MAP", "${error?.errorCode}: ${error?.description}")
+                                    }
+                                }
+                            }
+                            webViewRef = this
+                            loadUrl("https://appassets.androidplatform.net/assets/map/map.html")
+                        }
+                    },
+                    onRelease = { view ->
+                        if (webViewRef === view) {
+                            webViewRef = null
+                            mapReady = false
+                        }
+                        view.removeJavascriptInterface("MapHost")
+                        view.stopLoading()
+                        view.destroy()
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (!mapReady) {
+                    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            if (mapError == null) {
+                                CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text("正在加载地图…", style = MaterialTheme.typography.bodySmall)
+                            } else {
+                                Text(mapError.orEmpty(), style = MaterialTheme.typography.bodySmall)
+                                TextButton(onClick = {
+                                    mapError = null
+                                    webViewRef?.reload()
+                                }) {
+                                    Text("重新加载")
+                                }
                             }
                         }
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldInterceptRequest(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): WebResourceResponse? {
-                                val url = request?.url ?: return null
-                                return assetLoader.shouldInterceptRequest(url)
-                            }
-
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                super.onPageFinished(view, url)
-                                mapReady = true
-                            }
-                        }
-                        loadUrl("https://appassets.androidplatform.net/assets/map/map.html")
-                        webViewRef = this
                     }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(280.dp)
-            )
+                }
+            }
 
             // 可滚动的操作与信息面板
             Column(
